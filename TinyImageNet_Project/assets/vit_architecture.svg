@@ -64,7 +64,7 @@
 <!-- Side note -->
 <rect class="bg-note" x="510" y="318" width="120" height="42" rx="4"/>
 <text x="570" y="334" text-anchor="middle" class="label-note">laptop: dim=32</text>
-<text x="570" y="348" text-anchor="middle" class="label-note">desktop: dim=128</text>
+<text x="570" y="348" text-anchor="middle" class="label-note">desktop: dim=64</text>
 <line stroke="#9E9E9E" stroke-width="1" x1="510" y1="338" x2="490" y2="346"/>
 
 <line class="arrow" x1="320" y1="386" x2="320" y2="412"/>
@@ -82,7 +82,7 @@
 <!-- MHA -->
 <rect fill="#F9F0FF" stroke="#7B1FA2" stroke-width="1" x="190" y="494" width="260" height="40" rx="4"/>
 <text x="320" y="511" text-anchor="middle" class="label-main">Multi-Head Self-Attention</text>
-<text x="320" y="527" text-anchor="middle" class="label-sub">key_dim = proj_dim ÷ num_heads   ← bug fixed</text>
+<text x="320" y="527" text-anchor="middle" class="label-sub">key_dim = proj_dim ÷ num_heads</text>
 
 <line class="arrow" x1="320" y1="534" x2="320" y2="550"/>
 

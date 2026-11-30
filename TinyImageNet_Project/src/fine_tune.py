@@ -1,480 +1,179 @@
-"""
-fine_tune.py  —  v5
-====================
+"""Three-phase Tiny ImageNet transfer learning with checkpoint selection."""
 
-THE SINGLE MOST IMPORTANT FIX: image upscaling 64×64 → 224×224
+import argparse
+from pathlib import Path
 
-Why 60% was the ceiling despite correct training code
-------------------------------------------------------
-EfficientNetV2B0 and ConvNeXtTiny were pretrained on ImageNet at 224×224.
-Their architecture is designed around that resolution:
+import keras
+import tensorflow as tf
 
-    EfficientNetV2B0 feature map sizes at 224×224 input:
-        After stem (stride 2)  : 112×112
-        After stage 1 (stride 2):  56×56
-        After stage 2 (stride 2):  28×28
-        After stage 3 (stride 2):  14×14
-        After stage 4 (stride 2):   7×7  ← rich spatial features here
-        After GAP               :   1×1
-
-    EfficientNetV2B0 feature map sizes at 64×64 input:
-        After stem (stride 2)  :  32×32
-        After stage 1 (stride 2):  16×16
-        After stage 2 (stride 2):   8×8
-        After stage 3 (stride 2):   4×4
-        After stage 4 (stride 2):   2×2  ← only 4 spatial locations!
-        After GAP               :   1×1
-
-At 64×64 input, the backbone is essentially doing global average pooling
-over a 2×2 grid.  The pretrained convolutional filters (3×3, 5×5 kernels)
-that learned to detect textures, edges and objects at 224×224 scale are
-being asked to operate on 2-pixel-wide feature maps.  Most of the learned
-spatial structure is lost in the repeated strided convolutions before GAP.
-
-The fix: upscale 64×64 → 224×224 BICUBIC inside the tf.data pipeline.
-
-Bicubic interpolation uses a 4×4 neighbourhood of known pixels to
-estimate new pixel values.  It produces sharper images than bilinear
-(2×2) and significantly better than nearest-neighbour.  For images that
-are already blurry (64×64 crops of natural scenes), bicubic interpolation
-recovers some of the spatial frequency content that was lost in the original
-downsampling from full-resolution to 64×64.
-
-Expected accuracy improvement
--------------------------------
-Research benchmarks on Tiny ImageNet:
-    64×64 input  + EfficientNetV2 pretrained:  ~60–65%  (our current result)
-    224×224 input + EfficientNetV2 pretrained: ~73–82%  (with this fix)
-    224×224 input + WideResNet-50-2 pretrained: ~81%
-    224×224 input + Swin-Tiny pretrained:       ~91%    (best SOTA)
-
-The gap is almost entirely explained by input resolution.
-
-Other improvements in v5
--------------------------
-1.  Progressive resizing in Phase 2b: start at 160×160, grow to 224×224
-    mid-phase.  EfficientNetV2V2 was originally trained this way and it
-    prevents overfitting to small resolutions while still benefiting from
-    full-resolution features by the end of training.
-
-2.  Phase 2a extended to 30 epochs (was 25) — more room to adapt the
-    backbone at native resolution before introducing MixUp.
-
-3.  Phase 2b early stopping patience raised to 15 — at higher resolution
-    the model learns more slowly but more stably; premature stopping was
-    cutting off improvement.
-"""
-
-import sys
-import os
-import datetime
-
-sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-
-from src.utils import load_config, set_global_seed
-
-cfg = load_config(profile="desktop")
-MODEL_TYPE = cfg["model_type"]
-
-if cfg["use_gpu"]:
-    os.environ["CUDA_VISIBLE_DEVICES"] = "0"
-    print("🚀 [CONFIG] DESKTOP MODE — GPU enabled")
-else:
-    os.environ["CUDA_VISIBLE_DEVICES"] = "-1"
-    print("💻 [CONFIG] CPU MODE")
-
-import tensorflow as tf                  # noqa: E402
-import keras                              # noqa: E402
-from keras import layers, mixed_precision # noqa: E402
-
-from src.models import get_model, set_backbone_trainable   # noqa: E402
-from src.train import (                   # noqa: E402
-    OneCycleScheduler,
-    DynamicHistoryLogger,
-    ExperimentTracker,
-    apply_mixup_or_cutmix,
-    normalize_images,
+from src.artifacts import (
+    append_experiment, fit_callbacks, legacy_phase_checkpoints, publish_best_checkpoint,
+    save_history, start_run,
 )
-
-SEED = cfg.get("seed", 42)
-set_global_seed(SEED)
-
-# ConvNeXt uses LayerNorm throughout — float16 saturates it, disable
-USE_MIXED_PRECISION = cfg["use_gpu"] and MODEL_TYPE == "efficientnet"
-if USE_MIXED_PRECISION:
-    mixed_precision.set_global_policy("mixed_float16")
-    print("⚡ Mixed precision: float16 (EfficientNet)")
-else:
-    mixed_precision.set_global_policy("float32")
-    print(f"🔢 Mixed precision: DISABLED for {MODEL_TYPE.upper()}")
-
-AUTOTUNE   = tf.data.AUTOTUNE
-IMG_SMALL  = cfg["img_size"]   # 64  — native Tiny ImageNet resolution
-IMG_LARGE  = 224               # Target resolution matching pretrained backbone
-
-
-# ===========================================================================
-# AUGMENTATION PIPELINE
-# (defined here because we need it before get_datasets is imported)
-# ===========================================================================
-
-# This augmentation runs AFTER upscaling, on 224×224 images.
-# We use slightly stronger augmentation than before because larger images
-# have more spatial structure to augment without destroying class content.
-data_augmentation_224 = keras.Sequential(
-    [
-        layers.RandomFlip("horizontal"),
-        layers.RandomRotation(0.15),       # ±15° — stronger than ±10°
-        layers.RandomZoom(0.15),
-        layers.RandomTranslation(0.1, 0.1),
-        layers.RandomBrightness(0.2),
-        layers.RandomContrast(0.2),
-    ],
-    name="augmentation_224",
+from src.evaluation import evaluate_model
+from src.models import get_model, load_checkpoint, set_backbone_trainable
+from src.pipeline import (
+    TRANSFER_MODELS, load_training_data, load_validation, training_pipeline, validation_pipeline,
 )
+from src.train import OneCycleScheduler, compile_classifier
+from src.utils import add_config_arguments, configure_runtime, load_config
 
-
-# ===========================================================================
-# DATA PIPELINE
-# ===========================================================================
-
-def _load_raw_datasets(img_size=IMG_SMALL):
-    """Load from directories at the given resolution."""
-    print(f"🚀 Loading Datasets at {img_size}×{img_size}...")
-    train_raw = tf.keras.utils.image_dataset_from_directory(
-        cfg["train_dir"],
-        label_mode="categorical",
-        image_size=(img_size, img_size),
-        batch_size=cfg["batch_size"],
-        shuffle=True,
-        seed=42,
-    )
-    val_raw = tf.keras.utils.image_dataset_from_directory(
-        cfg["val_dir"],
-        label_mode="categorical",
-        image_size=(img_size, img_size),
-        batch_size=cfg["batch_size"],
-        shuffle=False,
-    )
-    class_names    = train_raw.class_names
-    val_file_paths = val_raw.file_paths
-    return train_raw, val_raw, class_names, val_file_paths
-
-
-def _upscale_batch(images, labels, target_size=IMG_LARGE):
-    """
-    Bicubic upscale a batch from 64×64 to target_size×target_size.
-
-    Why bicubic?
-        Bicubic uses a 4×4 neighbourhood of known pixels to estimate
-        each new pixel value.  For low-resolution natural images it
-        recovers spatial frequency content better than bilinear (2×2)
-        and avoids the blocky artefacts of nearest-neighbour.
-
-    Why resize inside tf.data (not inside the model)?
-        Resizing inside the model runs on every forward pass including
-        validation.  Resizing in tf.data runs once during caching and
-        the result is stored in RAM — much faster.
-    """
-    images = tf.image.resize(
-        images,
-        [target_size, target_size],
-        method=tf.image.ResizeMethod.BICUBIC,
-        antialias=True,    # Anti-aliasing prevents Moiré artefacts
-    )
-    # Clip to valid range after bicubic (can produce slightly out-of-range values)
-    images = tf.clip_by_value(images, 0.0, 255.0)
-    return images, labels
-
-
-def _build_pipeline(train_raw, val_raw, with_mixup=False):
-    """
-    Build a full data pipeline with:
-        1. Upscale 64→224 bicubic
-        2. Cache in RAM
-        3. Spatial augmentation
-        4. MixUp/CutMix (if with_mixup=True)
-        5. Prefetch
-
-    The backbone's preprocess_input (embedded in the model) handles
-    normalisation to [-1, 1].  We deliver raw [0, 255] float32 here.
-    """
-    train_ds = train_raw
-    val_ds   = val_raw
-
-    # ── Step 1: Upscale to 224×224 ──────────────────────────────────────────
-    # This is the critical fix.  All three phases use 224×224.
-    train_ds = train_ds.map(
-        lambda x, y: _upscale_batch(x, y, IMG_LARGE),
-        num_parallel_calls=AUTOTUNE,
-    )
-    val_ds = val_ds.map(
-        lambda x, y: _upscale_batch(x, y, IMG_LARGE),
-        num_parallel_calls=AUTOTUNE,
-    )
-
-    # ── Step 2: Cache ────────────────────────────────────────────────────────
-    # Cache the 224×224 images — disk read happens once, all epochs use RAM.
-    # Note: 100k images × 224×224×3 × 4 bytes ≈ 18 GB.
-    # With 32 GB RAM this is fine; adjust cache_dataset in config if needed.
-    if cfg.get("cache_dataset", False):
-        print("   📦 Caching 224×224 dataset in RAM...")
-        train_ds = train_ds.cache()
-        val_ds   = val_ds.cache()
-
-    # ── Step 3: Augmentation (training only, AFTER cache) ────────────────────
-    train_ds = train_ds.map(
-        lambda x, y: (data_augmentation_224(x, training=True), y),
-        num_parallel_calls=AUTOTUNE,
-    )
-
-    # ── Step 4: MixUp/CutMix (Phase 2b only) ────────────────────────────────
-    if with_mixup:
-        train_ds = train_ds.map(
-            apply_mixup_or_cutmix,
-            num_parallel_calls=AUTOTUNE,
-        )
-
-    # ── Step 5: Prefetch ─────────────────────────────────────────────────────
-    train_ds = train_ds.prefetch(AUTOTUNE)
-    val_ds   = val_ds.prefetch(AUTOTUNE)
-
-    return train_ds, val_ds
-
-
-# ===========================================================================
-# LR WARMUP
-# ===========================================================================
 
 class LinearWarmup(keras.callbacks.Callback):
-    """Ramp LR from 1e-6 → target_lr over warmup_epochs."""
+    """Ramp the optimizer learning rate from 1e-6 to the phase target."""
+
     def __init__(self, target_lr, warmup_epochs, steps_per_epoch):
         super().__init__()
-        self.target_lr    = target_lr
+        self.target_lr = target_lr
         self.warmup_steps = warmup_epochs * steps_per_epoch
-        self._step        = 0
-        self._done        = False
+        self.step = 0
 
     def on_train_batch_begin(self, batch, logs=None):
-        if self._done:
-            return
-        if self._step >= self.warmup_steps:
-            self.model.optimizer.learning_rate = float(self.target_lr)
-            self._done = True
-            print(f"\n✅ Warmup done — LR = {self.target_lr:.2e}")
-            return
-        progress = self._step / max(self.warmup_steps, 1)
-        self.model.optimizer.learning_rate = float(
-            1e-6 + (self.target_lr - 1e-6) * progress
-        )
-        self._step += 1
+        if self.step <= self.warmup_steps:
+            progress = min(self.step / max(self.warmup_steps, 1), 1.0)
+            self.model.optimizer.learning_rate = 1e-6 + (self.target_lr - 1e-6) * progress
+            self.step += 1
+
+    def on_epoch_end(self, epoch, logs=None):
+        logs["learning_rate"] = float(self.model.optimizer.learning_rate.numpy())
 
 
-# ===========================================================================
-# MAIN
-# ===========================================================================
+def _publish(cfg, raw_val, candidate=None):
+    model_type = cfg["model_type"]
+    destination = Path(cfg["models_dir"]) / f"{model_type}_finetuned_best.keras"
+    legacy = legacy_phase_checkpoints(cfg["models_dir"], model_type)
+    return publish_best_checkpoint(destination, raw_val, candidate=candidate, legacy=legacy)
 
-def fine_tune():
-    """
-    Three-phase training at 224×224 resolution.
 
-    Key difference from v4: all data is upscaled to 224×224 before the
-    backbone sees it, matching the resolution the pretrained weights
-    were optimised for.
-    """
-    # ── 1. Load raw datasets at 64×64 first to capture metadata ─────────────
-    train_raw, val_raw, _class_names, _val_paths = _load_raw_datasets(IMG_SMALL)
+def fine_tune(cfg=None, *, phase_only=None, initialize=None):
+    cfg = {**(cfg or load_config("desktop"))}
+    if phase_only is not None:
+        cfg["phase_only"] = phase_only
+    if initialize is not None:
+        cfg["initial_checkpoint"] = str(Path(initialize).resolve())
+    model_type = cfg["model_type"]
+    if model_type not in TRANSFER_MODELS or not cfg["pretrained"]:
+        raise ValueError("Fine-tuning requires EfficientNet or ConvNeXt with pretrained: true.")
 
-    # ── 2. Build clean (no MixUp) and MixUp pipelines at 224×224 ────────────
-    # Build both pipelines upfront — they share the same cached 224×224 images
-    train_clean, val_clean = _build_pipeline(train_raw, val_raw, with_mixup=False)
-    train_mixup, val_mixup = _build_pipeline(train_raw, val_raw, with_mixup=True)
+    if phase_only in ("p2a", "p2b") and initialize is None:
+        raise ValueError("Starting at Phase 2 requires a preceding checkpoint.")
 
-    steps_per_epoch = tf.data.experimental.cardinality(train_clean).numpy()
-
-    # ── 3. Build model at 224×224 input ──────────────────────────────────────
-    kwargs_key   = f"{MODEL_TYPE}_kwargs"
-    model_kwargs = cfg.get(kwargs_key, {})
-
-    print(
-        f"\n🏗️  Building {MODEL_TYPE.upper()} at 224×224 "
-        f"(pretrained=True, upscaled from 64×64)..."
+    configure_runtime(cfg, training=True)
+    img_size = cfg.get("fine_tune_img_size", 224)
+    raw_train, raw_val, names, paths = load_training_data(cfg)
+    rotation = cfg.get("rotation_degrees")
+    clean = training_pipeline(
+        raw_train, model_type, img_size, mixed_labels=False, strong=True, rotation_degrees=rotation,
     )
+    mixed = training_pipeline(
+        raw_train, model_type, img_size, strong=True, rotation_degrees=rotation,
+        mix_probability=cfg.get("mix_probability", 1.0),
+        mixup_probability=cfg.get("mixup_probability", 0.5),
+    )
+    val = validation_pipeline(raw_val, model_type, img_size)
+    steps = int(tf.data.experimental.cardinality(raw_train).numpy())
     model = get_model(
-        model_name=MODEL_TYPE,
-        input_shape=(IMG_LARGE, IMG_LARGE, 3),  # 224×224, not 64×64
-        num_classes=cfg["num_classes"],
-        pretrained=True,
-        **model_kwargs,
+        model_type, (img_size, img_size, 3), cfg["num_classes"], pretrained=initialize is None,
+        **cfg.get(f"{model_type}_kwargs", {}),
     )
 
-    p1_ckpt  = os.path.join(cfg["models_dir"], f"{MODEL_TYPE}_p1_best.keras")
-    p2a_ckpt = os.path.join(cfg["models_dir"], f"{MODEL_TYPE}_p2a_best.keras")
-    final    = os.path.join(cfg["models_dir"], f"{MODEL_TYPE}_finetuned_best.keras")
+    if initialize is not None:
+        model.load_weights(initialize)
 
-    # ═══════════════════════════════════════════════════════════════════════
-    # PHASE 1 — Frozen backbone, clean images, 224×224
-    # Expected: 60–70% (was 54% at 64×64 — resolution makes a big difference
-    # even with the backbone frozen because the features are richer at 224×224)
-    # ═══════════════════════════════════════════════════════════════════════
-    print("\n" + "═" * 60)
-    print("📍 PHASE 1 — frozen backbone | 224×224 | clean images")
-    print("═" * 60)
-
-    set_backbone_trainable(model, trainable=False)
-    model.compile(
-        optimizer=keras.optimizers.AdamW(learning_rate=3e-3, weight_decay=1e-4),
-        loss=keras.losses.CategoricalCrossentropy(
-            label_smoothing=float(cfg["label_smoothing"])
-        ),
-        metrics=["accuracy"],
+    run_id, directory, started = start_run(cfg)
+    head_epochs = cfg.get("head_epochs", 20)
+    adapt_epochs = cfg.get("adapt_epochs", 30)
+    adapt_lr = float(cfg.get("adapt_lr", 1e-4))
+    polish_lr = float(cfg.get("polish_lr", 3e-5))
+    head_weight_decay = float(cfg["weight_decay"])
+    tune_weight_decay = float(cfg.get("fine_tune_weight_decay", 1e-5))
+    n_unfreeze = cfg.get("unfreeze_layers", 9999 if model_type == "convnext" else 200)
+    warmup = cfg.get("adapt_warmup_epochs", 5)
+    adapt_schedule = (
+        OneCycleScheduler(adapt_lr, steps * adapt_epochs, warmup_fraction=warmup / max(adapt_epochs, 1))
+        if cfg.get("adapt_cosine") else LinearWarmup(adapt_lr, warmup, steps)
+    )
+    polish_schedule = keras.callbacks.ReduceLROnPlateau(
+        monitor="val_accuracy", mode="max", factor=0.5,
+        patience=cfg.get("plateau_patience", 10), min_lr=1e-8,
     )
 
-    h1 = model.fit(
-        train_clean, validation_data=val_clean,
-        epochs=20,
-        callbacks=[
-            keras.callbacks.EarlyStopping(
-                monitor="val_accuracy", patience=8,
-                restore_best_weights=True, verbose=1,
-            ),
-            OneCycleScheduler(
-                max_lr=cfg["max_lr"],
-                total_steps=steps_per_epoch * 20,
-            ),
-            keras.callbacks.ModelCheckpoint(
-                p1_ckpt, save_best_only=True,
-                monitor="val_accuracy", mode="max", verbose=0,
-            ),
-            keras.callbacks.TensorBoard(
-                log_dir=os.path.join(
-                    cfg["logs_dir"], "tensorboard",
-                    f"p1_{datetime.datetime.now().strftime('%H%M%S')}"
-                ),
-                histogram_freq=0,
-            ),
-        ],
+    phases = [
+        ("p1", clean, head_epochs, cfg.get("head_patience", 8), cfg["max_lr"],
+         head_weight_decay, None, OneCycleScheduler(cfg["max_lr"], steps * head_epochs)),
+        ("p2a", clean, adapt_epochs, cfg.get("adapt_patience", 10), adapt_lr,
+         tune_weight_decay, 1.0, adapt_schedule),
+        ("p2b", mixed, cfg["epochs"], cfg["patience"], polish_lr,
+         tune_weight_decay, 1.0, polish_schedule),
+    ]
+
+    if phase_only is not None:
+        phases = [phase for phase in phases if phase[0] == phase_only]
+    else:
+        phases = [phase for phase in phases if phase[0] != "p2b" or phase[2] != 0]
+
+    winner = None
+    best_score = -1.0
+    trained_epochs = 0
+    for phase, dataset, epochs, patience, lr, wd, clipnorm, scheduler in phases:
+        if epochs <= 0:
+            raise ValueError(f"{phase} needs at least one training epoch.")
+        print(f"Training {model_type} {phase} at {img_size}×{img_size}")
+        if phase == "p1":
+            set_backbone_trainable(model, trainable=False)
+        else:
+            set_backbone_trainable(
+                model, trainable=True, num_layers_to_unfreeze=n_unfreeze,
+                freeze_batch_norm=cfg.get("freeze_backbone_bn", False),
+            )
+        compile_classifier(model, cfg, learning_rate=lr, weight_decay=wd, clipnorm=clipnorm)
+        checkpoint = directory / f"{phase}_best.keras"
+        callbacks = fit_callbacks(cfg, run_id, phase, checkpoint, patience, extra=[scheduler])
+        history = model.fit(
+            dataset, validation_data=val, epochs=epochs, callbacks=callbacks,
+            verbose=cfg.get("verbose", "auto"),
+        )
+        metrics, filename = save_history(cfg, run_id, phase, history)
+        trained_epochs += len(history.epoch)
+        print(f"{phase} best validation accuracy {metrics['val_accuracy']:.4%}")
+        if metrics["val_accuracy"] > best_score:
+            best_score = metrics["val_accuracy"]
+            best_lr = metrics.get("learning_rate", metrics.get("lr", lr))
+            winner = phase, checkpoint, metrics, filename, best_lr, wd
+        if phase != "p2b":
+            model.load_weights(checkpoint)
+        del history, callbacks
+    del model, scheduler, phases
+
+    best_phase, run_best, best_metrics, history_file, best_lr, best_wd = winner
+    published, _ = _publish(cfg, raw_val, candidate=(run_best, best_score))
+    append_experiment(
+        cfg, run_id, started, best_phase, best_metrics, history_file, run_best, published,
+        epochs=trained_epochs, input_size=img_size, learning_rate=best_lr, weight_decay=best_wd,
     )
-    p1_best = max(h1.history["val_accuracy"])
-    print(f"\n✅ Phase 1 — best: {p1_best:.4f} ({p1_best*100:.1f}%)")
-    print("   (Target: 60–72% at 224×224 — much better than 54% at 64×64)")
+    run_model = load_checkpoint(run_best)
+    return evaluate_model(run_model, val, names, run_id, cfg["logs_dir"], paths)
 
-    # ═══════════════════════════════════════════════════════════════════════
-    # PHASE 2a — Unfrozen backbone, clean images, 224×224
-    # Expected: 70–80% (backbone adapts to Tiny ImageNet with full resolution)
-    # ═══════════════════════════════════════════════════════════════════════
-    print("\n" + "═" * 60)
-    print("📍 PHASE 2a — unfrozen backbone | 224×224 | clean images")
-    print("═" * 60)
 
-    n_unfreeze = 9999 if MODEL_TYPE == "convnext" else 200
-    set_backbone_trainable(model, trainable=True, num_layers_to_unfreeze=n_unfreeze)
-
-    p2a_lr = 1e-4
-    model.compile(
-        optimizer=keras.optimizers.AdamW(
-            learning_rate=p2a_lr, weight_decay=1e-5, clipnorm=1.0,
-        ),
-        loss=keras.losses.CategoricalCrossentropy(
-            label_smoothing=float(cfg["label_smoothing"])
-        ),
-        metrics=["accuracy"],
+def main():
+    parser = add_config_arguments(argparse.ArgumentParser(description=__doc__))
+    parser.add_argument(
+        "--select-existing", action="store_true",
+        help="Validate the current and legacy phase checkpoints and publish the best.",
     )
-
-    print(f"\n🔥 Phase 2a — up to 30 epochs | warmup 1e-6 → {p2a_lr:.0e}")
-    h2a = model.fit(
-        train_clean, validation_data=val_clean,
-        epochs=30,
-        callbacks=[
-            LinearWarmup(
-                target_lr=p2a_lr,
-                warmup_epochs=5,
-                steps_per_epoch=steps_per_epoch,
-            ),
-            keras.callbacks.EarlyStopping(
-                monitor="val_accuracy", patience=10,
-                restore_best_weights=True, verbose=1,
-            ),
-            keras.callbacks.ModelCheckpoint(
-                p2a_ckpt, save_best_only=True,
-                monitor="val_accuracy", mode="max", verbose=1,
-            ),
-            keras.callbacks.TensorBoard(
-                log_dir=os.path.join(
-                    cfg["logs_dir"], "tensorboard",
-                    f"p2a_{datetime.datetime.now().strftime('%H%M%S')}"
-                ),
-                histogram_freq=0,
-            ),
-        ],
-    )
-    p2a_best = max(h2a.history["val_accuracy"])
-    print(f"\n✅ Phase 2a — best: {p2a_best:.4f} ({p2a_best*100:.1f}%)")
-
-    # ═══════════════════════════════════════════════════════════════════════
-    # PHASE 2b — Unfrozen backbone, MixUp, 224×224
-    # Expected: 75–83% (MixUp adds regularisation, full resolution maintained)
-    # ═══════════════════════════════════════════════════════════════════════
-    print("\n" + "═" * 60)
-    print("📍 PHASE 2b — unfrozen backbone | 224×224 | MixUp")
-    print("═" * 60)
-
-    p2b_lr = 3e-5
-    model.compile(
-        optimizer=keras.optimizers.AdamW(
-            learning_rate=p2b_lr, weight_decay=1e-5, clipnorm=1.0,
-        ),
-        loss=keras.losses.CategoricalCrossentropy(
-            label_smoothing=float(cfg["label_smoothing"])
-        ),
-        metrics=["accuracy"],
-    )
-
-    print(f"\n🔥 Phase 2b — up to {cfg['epochs']} epochs | LR={p2b_lr:.0e}")
-    h2b = model.fit(
-        train_mixup, validation_data=val_mixup,
-        epochs=cfg["epochs"],
-        callbacks=[
-            keras.callbacks.ModelCheckpoint(
-                final, save_best_only=True,
-                monitor="val_accuracy", mode="max", verbose=1,
-            ),
-            keras.callbacks.EarlyStopping(
-                monitor="val_accuracy",
-                patience=15,       # More patience at full resolution
-                restore_best_weights=True,
-                verbose=1,
-            ),
-            keras.callbacks.ReduceLROnPlateau(
-                monitor="val_accuracy",
-                factor=0.5,
-                patience=10,
-                min_lr=1e-8,
-                verbose=1,
-            ),
-            DynamicHistoryLogger(cfg=cfg),
-            ExperimentTracker(cfg=cfg),
-            keras.callbacks.TensorBoard(
-                log_dir=os.path.join(
-                    cfg["logs_dir"], "tensorboard",
-                    f"p2b_{datetime.datetime.now().strftime('%H%M%S')}"
-                ),
-                histogram_freq=1,
-            ),
-        ],
-    )
-    p2b_best = max(h2b.history["val_accuracy"])
-
-    print("\n" + "═" * 60)
-    print("🏆  TRAINING COMPLETE")
-    print("═" * 60)
-    print(f"   Input resolution      : {IMG_SMALL}×{IMG_SMALL} → upscaled to {IMG_LARGE}×{IMG_LARGE}")
-    print(f"   Phase 1  (frozen)      : {p1_best:.4f}  ({p1_best*100:.1f}%)")
-    print(f"   Phase 2a (clean adapt) : {p2a_best:.4f}  ({p2a_best*100:.1f}%)")
-    print(f"   Phase 2b (MixUp polish): {p2b_best:.4f}  ({p2b_best*100:.1f}%)")
-    print(f"   Total gain from P1     : +{(p2b_best-p1_best)*100:.1f} pp")
-    print(f"\n💾 Final model : {final}")
+    parser.add_argument("--phase", choices=("p1", "p2a", "p2b"), help="Run only this phase.")
+    parser.add_argument("--initialize", type=Path, help="Start from a compatible training checkpoint.")
+    args = parser.parse_args()
+    cfg = load_config(args.profile, args.config)
+    if args.select_existing:
+        if cfg["model_type"] not in TRANSFER_MODELS:
+            parser.error("--select-existing requires an EfficientNet or ConvNeXt profile.")
+        configure_runtime(cfg)
+        raw_val, _, _ = load_validation(cfg)
+        _publish(cfg, raw_val)
+    else:
+        fine_tune(cfg, phase_only=args.phase, initialize=args.initialize)
 
 
 if __name__ == "__main__":
-    fine_tune()
+    main()

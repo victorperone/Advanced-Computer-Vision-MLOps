@@ -1,259 +1,94 @@
-"""
-evaluation.py
+"""Evaluate Tiny ImageNet checkpoints and export per-image and per-class results."""
 
-Post-training evaluation pipeline.
+import argparse
+from pathlib import Path
 
-This module automatically analyzes model predictions and produces
-artifacts that can later be explored in notebooks.
-
-Generated artifacts:
-
-logs/evaluation/<model_name>/
-    predictions.csv
-    misclassified_images.csv
-    hardest_classes.csv
-    most_confused_pairs.csv
-    classification_report.txt
-    confusion_matrix.png
-"""
-
-import os
+from matplotlib.figure import Figure
 import numpy as np
 import pandas as pd
-import matplotlib.pyplot as plt
-import seaborn as sns
+from sklearn.metrics import classification_report, confusion_matrix
 
-from sklearn.metrics import confusion_matrix
-from sklearn.metrics import classification_report
+from src.inference import predict_validation, validation_accuracy
+from src.models import load_checkpoint
+from src.pipeline import load_validation
+from src.utils import add_config_arguments, configure_runtime, load_config
+
+
+def write_evaluation(probabilities, targets, class_names, model_name, logs_dir, image_paths):
+    accuracy = validation_accuracy(probabilities, targets)
+    count = len(class_names)
+    if probabilities.shape != (len(image_paths), count) or len(targets) != len(image_paths):
+        raise ValueError("Prediction count or class count does not match validation metadata.")
+
+    predicted = probabilities.argmax(axis=1)
+    names = np.asarray(class_names)
+    labels = np.arange(count)
+    output = Path(logs_dir) / "evaluation" / model_name
+    output.mkdir(parents=True, exist_ok=True)
+
+    predictions = pd.DataFrame({
+        "image_path": image_paths,
+        "true_label_index": targets,
+        "predicted_label_index": predicted,
+        "confidence": probabilities.max(axis=1),
+        "true_label": names[targets],
+        "predicted_label": names[predicted],
+    })
+    predictions.to_csv(output / "predictions.csv", index=False)
+    errors = predictions[predictions.true_label_index != predictions.predicted_label_index]
+    errors.sort_values("confidence", ascending=False).to_csv(
+        output / "misclassified_images.csv", index=False,
+    )
+    (errors.groupby(["true_label", "predicted_label"]).size()
+     .rename_axis(["true_class", "predicted_class"])
+     .reset_index(name="count").sort_values("count", ascending=False)
+     .to_csv(output / "most_confused_pairs.csv", index=False))
+
+    matrix = confusion_matrix(targets, predicted, labels=labels)
+    counts = matrix.sum(axis=1)
+    per_class = np.divide(matrix.diagonal(), counts, out=np.zeros(count), where=counts > 0)
+    pd.DataFrame({"class": names, "accuracy": per_class, "samples": counts}).sort_values(
+        "accuracy",
+    ).to_csv(output / "hardest_classes.csv", index=False)
+    report = classification_report(targets, predicted, labels=labels, target_names=class_names, zero_division=0)
+    (output / "classification_report.txt").write_text(report)
+
+    fig = Figure(figsize=(12, 10))
+    axis = fig.subplots()
+    image = axis.imshow(matrix, cmap="Blues", interpolation="nearest")
+    axis.set(title="Confusion Matrix", xlabel="Predicted", ylabel="True", xticks=[], yticks=[])
+    fig.colorbar(image, ax=axis)
+    fig.tight_layout()
+    fig.savefig(output / "confusion_matrix.png")
+
+    k = min(5, count)
+    highest = np.argsort(-probabilities, axis=1, kind="stable")[:, :k]
+    top_k = float(np.mean(np.any(highest == targets[:, None], axis=1)))
+    print(f"{model_name}: top-1 {accuracy:.2%}, top-{k} {top_k:.2%}. Reports in {output}")
+    return {"accuracy": accuracy, "top_k_accuracy": top_k, "output_dir": output}
 
 
 def evaluate_model(model, dataset, class_names, model_name, logs_dir, image_paths):
-    """
-    Run evaluation on validation dataset and generate artifacts.
+    """Generate reports from a validation dataset already prepared for the model."""
+    probabilities, targets = predict_validation(model, dataset, preprocess=False)
+    return write_evaluation(probabilities, targets, class_names, model_name, logs_dir, image_paths)
 
-    Parameters
-    ----------
-    model : keras.Model
-        Trained neural network
 
-    dataset : tf.data.Dataset
-        Validation dataset
+def evaluate_checkpoint(path, cfg):
+    raw, names, paths = load_validation(cfg, cache=cfg.get("cache_dataset", False))
+    model = load_checkpoint(path)
+    probabilities, targets = predict_validation(model, raw)
+    return write_evaluation(probabilities, targets, names, Path(path).stem, cfg["logs_dir"], paths)
 
-    class_names : list
-        Dataset class labels
 
-    model_name : str
-        Model architecture name
+def main():
+    parser = add_config_arguments(argparse.ArgumentParser(description=__doc__))
+    parser.add_argument("--model", type=Path, required=True)
+    args = parser.parse_args()
+    cfg = load_config(args.profile, args.config)
+    configure_runtime(cfg)
+    evaluate_checkpoint(args.model, cfg)
 
-    logs_dir : str
-        Root logs directory
 
-    image_paths : list
-        Original image file paths from dataset
-    """
-
-    print("\n🔎 Starting evaluation pipeline...")
-
-    # ------------------------------------------------------------
-    # Storage containers
-    # ------------------------------------------------------------
-
-    y_true = []
-    y_pred = []
-    confidences = []
-    paths = []
-
-    path_index = 0
-
-    # ------------------------------------------------------------
-    # Iterate through validation dataset
-    # ------------------------------------------------------------
-
-    for images, labels in dataset:
-
-        batch_size = images.shape[0]
-
-        predictions = model.predict(images, verbose=0)
-
-        true_classes = np.argmax(labels.numpy(), axis=1)
-        pred_classes = np.argmax(predictions, axis=1)
-
-        conf = np.max(predictions, axis=1)
-
-        y_true.extend(true_classes)
-        y_pred.extend(pred_classes)
-        confidences.extend(conf)
-
-        # Match images to their original file paths
-        batch_paths = image_paths[path_index:path_index + batch_size]
-        paths.extend(batch_paths)
-
-        path_index += batch_size
-
-    y_true = np.array(y_true)
-    y_pred = np.array(y_pred)
-    confidences = np.array(confidences)
-
-    # ------------------------------------------------------------
-    # Create evaluation directory
-    # ------------------------------------------------------------
-
-    eval_dir = os.path.join(logs_dir, "evaluation", model_name)
-    os.makedirs(eval_dir, exist_ok=True)
-
-    print(f"📂 Saving evaluation artifacts to {eval_dir}")
-
-    # ------------------------------------------------------------
-    # 1️⃣ Save predictions.csv
-    # ------------------------------------------------------------
-
-    predictions_df = pd.DataFrame({
-        "image_path": paths,
-        "true_label_index": y_true,
-        "predicted_label_index": y_pred,
-        "confidence": confidences
-    })
-
-    predictions_df["true_label"] = predictions_df["true_label_index"].apply(
-        lambda x: class_names[x]
-    )
-
-    predictions_df["predicted_label"] = predictions_df["predicted_label_index"].apply(
-        lambda x: class_names[x]
-    )
-
-    predictions_path = os.path.join(eval_dir, "predictions.csv")
-
-    predictions_df.to_csv(predictions_path, index=False)
-
-    print("📄 predictions.csv saved")
-
-    # ------------------------------------------------------------
-    # 2️⃣ Save misclassified_images.csv
-    # ------------------------------------------------------------
-
-    errors = predictions_df[
-        predictions_df.true_label_index != predictions_df.predicted_label_index
-    ].copy()
-
-    # Sort by confidence (most confident wrong predictions first)
-    errors = errors.sort_values("confidence", ascending=False)
-
-    misclassified_path = os.path.join(eval_dir, "misclassified_images.csv")
-
-    errors.to_csv(misclassified_path, index=False)
-
-    print("📄 misclassified_images.csv saved")
-
-    # ------------------------------------------------------------
-    # 3️⃣ Hardest classes analysis
-    # ------------------------------------------------------------
-
-    print("📉 Computing hardest classes...")
-
-    class_accuracy = []
-
-    for i, class_name in enumerate(class_names):
-
-        mask = y_true == i
-        total = np.sum(mask)
-
-        if total == 0:
-            continue
-
-        correct = np.sum((y_true == i) & (y_pred == i))
-        accuracy = correct / total
-
-        class_accuracy.append({
-            "class": class_name,
-            "accuracy": accuracy,
-            "samples": int(total)
-        })
-
-    hardest_df = pd.DataFrame(class_accuracy)
-
-    hardest_df = hardest_df.sort_values("accuracy")
-
-    hardest_path = os.path.join(eval_dir, "hardest_classes.csv")
-
-    hardest_df.to_csv(hardest_path, index=False)
-
-    print("📄 hardest_classes.csv saved")
-
-    # ------------------------------------------------------------
-    # 4️⃣ Most confused class pairs
-    # ------------------------------------------------------------
-
-    print("🔀 Computing confused class pairs...")
-
-    errors_mask = y_true != y_pred
-
-    error_true = y_true[errors_mask]
-    error_pred = y_pred[errors_mask]
-
-    confusion_pairs = pd.DataFrame({
-        "true_class": [class_names[i] for i in error_true],
-        "predicted_class": [class_names[i] for i in error_pred]
-    })
-
-    pair_counts = (
-        confusion_pairs
-        .groupby(["true_class", "predicted_class"])
-        .size()
-        .reset_index(name="count")
-        .sort_values("count", ascending=False)
-    )
-
-    pairs_path = os.path.join(eval_dir, "most_confused_pairs.csv")
-
-    pair_counts.to_csv(pairs_path, index=False)
-
-    print("📄 most_confused_pairs.csv saved")
-
-    # ------------------------------------------------------------
-    # 5️⃣ Classification report
-    # ------------------------------------------------------------
-
-    report = classification_report(
-        y_true,
-        y_pred,
-        target_names=class_names
-    )
-
-    report_path = os.path.join(eval_dir, "classification_report.txt")
-
-    with open(report_path, "w") as f:
-        f.write(report)
-
-    print("📄 classification_report.txt saved")
-
-    # ------------------------------------------------------------
-    # 6️⃣ Confusion matrix
-    # ------------------------------------------------------------
-
-    print("📊 Generating confusion matrix...")
-
-    cm = confusion_matrix(y_true, y_pred)
-
-    plt.figure(figsize=(12, 10))
-
-    sns.heatmap(
-        cm,
-        cmap="Blues",
-        xticklabels=False,
-        yticklabels=False
-    )
-
-    plt.title("Confusion Matrix")
-    plt.xlabel("Predicted")
-    plt.ylabel("True")
-
-    cm_path = os.path.join(eval_dir, "confusion_matrix.png")
-
-    plt.tight_layout()
-    plt.savefig(cm_path)
-    plt.close()
-
-    print("📄 confusion_matrix.png saved")
-
-    print("\n✅ Evaluation pipeline completed successfully!")
+if __name__ == "__main__":
+    main()

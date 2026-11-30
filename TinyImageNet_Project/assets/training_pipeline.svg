@@ -39,17 +39,17 @@
 
 <line class="arrow" x1="140" y1="92" x2="140" y2="118"/>
 
-<!-- Step 2: Standardise -->
+<!-- Step 2: Cache -->
 <rect class="step" x="30" y="118" width="220" height="48" rx="6"/>
-<text x="140" y="137" text-anchor="middle" class="lbl">2 — ImageNet standardisation</text>
-<text x="140" y="153" text-anchor="middle" class="mono">μ,σ  (scratch models only)</text>
+<text x="140" y="137" text-anchor="middle" class="lbl">2 — Optional native cache</text>
+<text x="140" y="153" text-anchor="middle" class="mono">share raw batches across phases</text>
 
 <line class="arrow" x1="140" y1="166" x2="140" y2="192"/>
 
-<!-- Step 3: Cache -->
+<!-- Step 3: Resize -->
 <rect class="cache" x="30" y="192" width="220" height="48" rx="6"/>
-<text x="140" y="211" text-anchor="middle" class="lbl">3 — .cache()  in RAM</text>
-<text x="140" y="228" text-anchor="middle" class="sub">disk I/O eliminated after epoch 1</text>
+<text x="140" y="211" text-anchor="middle" class="lbl">3 — Resize if needed</text>
+<text x="140" y="228" text-anchor="middle" class="sub">bicubic upscaling for transfer learning</text>
 
 <!-- Why cache here note -->
 <rect class="warn" x="260" y="196" width="146" height="40" rx="4"/>
@@ -62,7 +62,7 @@
 
 <!-- Step 4: Augment -->
 <rect class="aug" x="30" y="266" width="220" height="66" rx="6"/>
-<text x="140" y="284" text-anchor="middle" class="lbl">4 — Spatial augmentation</text>
+<text x="140" y="284" text-anchor="middle" class="lbl">4 — Augment raw pixels</text>
 <text x="140" y="300" text-anchor="middle" class="sub">Flip · Rotation · Zoom · Translation</text>
 <text x="140" y="315" text-anchor="middle" class="sub">Brightness · Contrast</text>
 
@@ -70,8 +70,8 @@
 
 <!-- Step 5: MixUp / CutMix -->
 <rect class="aug" x="30" y="358" width="220" height="48" rx="6"/>
-<text x="140" y="377" text-anchor="middle" class="lbl">5 — MixUp / CutMix (50/50)</text>
-<text x="140" y="393" text-anchor="middle" class="sub">α=0.4  ·  batch-level blending</text>
+<text x="140" y="377" text-anchor="middle" class="lbl">5 — Normalize and mix</text>
+<text x="140" y="393" text-anchor="middle" class="sub">scratch standardization · MixUp / CutMix</text>
 
 <line class="arrow" x1="140" y1="406" x2="140" y2="432"/>
 
@@ -83,15 +83,15 @@
 <!-- ══════════════ RIGHT COLUMN: callbacks ════════════════════════════════ -->
 
 <text x="530" y="44" text-anchor="middle" font-family="Arial,sans-serif"
-      font-size="13" font-weight="700" fill="#1A237E">Training Callbacks</text>
+      font-size="13" font-weight="700" fill="#1A237E">Training and Run Outputs</text>
 
 <rect class="cb" x="416" y="56" width="228" height="38" rx="5"/>
-<text x="530" y="72" text-anchor="middle" class="lbl">GlobalCheckpoint</text>
-<text x="530" y="87" text-anchor="middle" class="sub">beats all-time best across runs</text>
+<text x="530" y="72" text-anchor="middle" class="lbl">Run checkpoint</text>
+<text x="530" y="87" text-anchor="middle" class="sub">publish after validation comparison</text>
 
 <rect class="cb" x="416" y="104" width="228" height="38" rx="5"/>
 <text x="530" y="120" text-anchor="middle" class="lbl">EarlyStopping</text>
-<text x="530" y="135" text-anchor="middle" class="sub">patience + restore_best_weights</text>
+<text x="530" y="135" text-anchor="middle" class="sub">patience on validation accuracy</text>
 
 <rect class="cb" x="416" y="152" width="228" height="46" rx="5"/>
 <text x="530" y="168" text-anchor="middle" class="lbl">OneCycleScheduler</text>
@@ -99,16 +99,16 @@
 <text x="530" y="196" text-anchor="middle" class="sub">70% cosine annealing</text>
 
 <rect class="cb" x="416" y="208" width="228" height="38" rx="5"/>
-<text x="530" y="224" text-anchor="middle" class="lbl">ExperimentTracker</text>
+<text x="530" y="224" text-anchor="middle" class="lbl">Experiment summary</text>
 <text x="530" y="239" text-anchor="middle" class="sub">appends to experiment_logs.csv</text>
 
 <rect class="cb" x="416" y="256" width="228" height="38" rx="5"/>
-<text x="530" y="272" text-anchor="middle" class="lbl">DynamicHistoryLogger</text>
+<text x="530" y="272" text-anchor="middle" class="lbl">Training history</text>
 <text x="530" y="287" text-anchor="middle" class="sub">per-epoch CSV + auto-plot</text>
 
 <rect class="cb" x="416" y="304" width="228" height="38" rx="5"/>
 <text x="530" y="320" text-anchor="middle" class="lbl">TensorBoard</text>
-<text x="530" y="335" text-anchor="middle" class="sub">live curves + weight histograms</text>
+<text x="530" y="335" text-anchor="middle" class="sub">per-phase learning curves</text>
 
 <!-- ══════════════ BOTTOM: compile config ════════════════════════════════ -->
 <rect fill="#FAFAFA" stroke="#BDBDBD" stroke-width="1" x="30" y="502" width="614" height="46" rx="6"/>

@@ -7,7 +7,7 @@ from training history CSV files.
 
 import os
 import pandas as pd
-import matplotlib.pyplot as plt
+from matplotlib.figure import Figure
 
 
 def generate_training_plot(history_path, model_name, logs_dir):
@@ -28,7 +28,8 @@ def generate_training_plot(history_path, model_name, logs_dir):
 
     df = pd.read_csv(history_path)
 
-    fig, ax = plt.subplots(1, 2, figsize=(12, 5))
+    fig = Figure(figsize=(12, 5))
+    ax = fig.subplots(1, 2)
 
     # ------------------------------------------------------------
     # Accuracy plot
@@ -62,8 +63,7 @@ def generate_training_plot(history_path, model_name, logs_dir):
     plot_name = os.path.basename(history_path).replace(".csv", ".png")
     output_path = os.path.join(plot_dir, plot_name)
 
-    plt.tight_layout()
-    plt.savefig(output_path)
-    plt.close()
+    fig.tight_layout()
+    fig.savefig(output_path)
 
     print(f"📈 Training plot saved → {output_path}")

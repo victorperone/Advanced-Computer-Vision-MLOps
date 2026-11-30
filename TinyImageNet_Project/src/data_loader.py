@@ -1,53 +1,69 @@
-import os
-import shutil
+"""Organize Tiny ImageNet validation images using the supplied annotations."""
 
-# --- CONFIGURATION ---
-# We point to where the 'val' data currently sits
-base_val_dir = 'data/tiny-imagenet-200/val'
-images_dir = os.path.join(base_val_dir, 'images')
-annotations_file = os.path.join(base_val_dir, 'val_annotations.txt')
+import argparse
+from collections import defaultdict
+import csv
+from pathlib import Path
 
-def organize_validation_data():
-    """
-    This function reads the text file that tells us which image belongs to which class,
-    creates a folder for that class, and moves the image inside it.
-    """
-    
-    # 1. Safety Check: Does the annotations file exist?
-    if not os.path.exists(annotations_file):
-        print(f"ERROR: Could not find {annotations_file}. Are you in the project root?")
-        return
+from src.utils import add_config_arguments, load_config
 
-    # 2. Open the 'map' (the text file)
-    # This file has lines like: val_0.jpg  n03444034  0  0  64  64
-    print("Step 5: Reading val_annotations.txt...")
-    with open(annotations_file, 'r') as f:
-        lines = f.readlines()
 
-    # 3. Loop through every image mentioned in the file
-    print(f"Processing {len(lines)} validation images...")
-    for line in lines:
-        # Split the line by tabs
-        parts = line.split('\t')
-        image_name = parts[0]   # Example: 'val_0.jpg'
-        class_id = parts[1]     # Example: 'n03444034'
+IMAGE_SUFFIXES = {".jpeg", ".jpg", ".png", ".bmp", ".gif"}
 
-        # 4. Create a folder for this class if it doesn't exist yet
-        # New path: data/tiny-imagenet-200/val/images/n03444034/
-        class_folder_path = os.path.join(images_dir, class_id)
-        
-        if not os.path.exists(class_folder_path):
-            os.makedirs(class_folder_path)
 
-        # 5. Define where the image is NOW and where it SHOULD GO
-        current_location = os.path.join(images_dir, image_name)
-        new_location = os.path.join(class_folder_path, image_name)
+def validation_annotations(path):
+    labels = {}
+    with Path(path).open(newline="") as file:
+        for row in csv.reader(file, delimiter="\t"):
+            filename, class_id = row[:2]
+            key = filename.casefold()
+            if (key in labels or Path(filename).name != filename or Path(class_id).name != class_id
+                    or class_id in {"", ".", ".."}):
+                raise ValueError(f"Invalid validation annotation for {filename!r}.")
+            labels[key] = (filename, class_id)
+    if not labels:
+        raise ValueError(f"No validation annotations found in {path}.")
+    return labels
 
-        # 6. Move the image
-        if os.path.exists(current_location):
-            shutil.move(current_location, new_location)
 
-    print("✅ SUCCESS: Validation folder is now organized by class folders!")
+def organize_validation_data(images_dir=None):
+    images = Path(images_dir or load_config()["val_dir"])
+    val_root = images.parent
+    annotations = validation_annotations(val_root / "val_annotations.txt")
+    images.mkdir(exist_ok=True)
+
+    # Index the flat, current and notebook-era layouts before moving any files.
+    sources = defaultdict(list)
+    for path in val_root.rglob("*"):
+        if path.is_file() and path.suffix.lower() in IMAGE_SUFFIXES:
+            sources[path.name.casefold()].append(path)
+
+    moves = []
+    for key, (filename, class_id) in annotations.items():
+        matches = sources[key]
+        if len(matches) != 1:
+            reason = "missing" if not matches else "duplicated"
+            raise ValueError(f"Validation image {filename} is {reason}.")
+        source = matches[0]
+        target = images / class_id / filename
+        if source != target:
+            moves.append((source, target))
+
+    unexpected = sources.keys() - annotations.keys()
+    if unexpected:
+        raise ValueError(f"Unexpected validation image {min(unexpected)}.")
+    for source, target in moves:
+        target.parent.mkdir(exist_ok=True)
+        source.rename(target)
+    print(f"Verified {len(annotations)} validation images and organized {len(moves)}.")
+    return len(moves)
+
+
+def main():
+    parser = add_config_arguments(argparse.ArgumentParser(description=__doc__))
+    args = parser.parse_args()
+    organize_validation_data(load_config(args.profile, args.config)["val_dir"])
+
 
 if __name__ == "__main__":
-    organize_validation_data()
+    main()

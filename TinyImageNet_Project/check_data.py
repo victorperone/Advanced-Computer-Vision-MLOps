@@ -1,41 +1,46 @@
-import os
+"""Check Tiny ImageNet class coverage and validation annotations."""
 
-# Define the paths we expect to see
-base_dir = "data/tiny-imagenet-200"
-val_dir = os.path.join(base_dir, "val")
+import argparse
+from pathlib import Path
 
-print("🔍 --- TINY IMAGENET PATH DIAGNOSTIC ---")
-print(f"Current Working Directory: {os.getcwd()}")
-print(f"Looking for dataset at: {os.path.abspath(base_dir)}")
-print("-" * 40)
+from src.data_loader import IMAGE_SUFFIXES, validation_annotations
+from src.utils import add_config_arguments, load_config
 
-# 1. Check if the base validation folder exists
-if not os.path.exists(val_dir):
-    print("❌ FATAL: The 'val' directory does not exist at all!")
-else:
-    print("✅ 'val' directory found.")
-    
-    # Let's see what is directly inside 'val'
-    val_contents = os.listdir(val_dir)
-    print(f"📂 Contents of 'val/': {val_contents}")
-    
-    # 2. Check for the 'images' subfolder
-    if 'images' in val_contents:
-        images_path = os.path.join(val_dir, 'images')
-        subfolders = os.listdir(images_path)
-        print(f"✅ 'val/images/' folder found.")
-        print(f"📁 Number of items inside 'val/images/': {len(subfolders)}")
-        
-        # Check if they are folders (classes) or just flat .jpg files
-        if len(subfolders) > 0:
-            sample_item = os.path.join(images_path, subfolders[0])
-            if os.path.isdir(sample_item):
-                print(f"✨ Structure looks CORRECT (Categorical Folders found: e.g., {subfolders[0]})")
-            else:
-                print(f"⚠️ Structure looks FLAT (Files found instead of folders: e.g., {subfolders[0]})")
-                print("   👉 You need to run 'python -m src.data_loader'!")
-    else:
-        print("❌ ERROR: 'images' folder is MISSING from inside 'val/'!")
-        print("   👉 The folder might have been deleted, or the structure was altered.")
 
-print("-" * 40)
+def class_image_counts(directory):
+    return {
+        folder.name: sum(path.is_file() and path.suffix.lower() in IMAGE_SUFFIXES
+                         for path in folder.rglob("*"))
+        for folder in Path(directory).iterdir() if folder.is_dir() and not folder.name.startswith(".")
+    }
+
+
+def check_data(cfg):
+    train_counts = class_image_counts(cfg["train_dir"])
+    val_counts = class_image_counts(cfg["val_dir"])
+    if len(train_counts) != cfg["num_classes"] or train_counts.keys() != val_counts.keys():
+        raise ValueError("Training and validation must have the same configured class folders.")
+    if not all(train_counts.values()) or not all(val_counts.values()):
+        raise ValueError("Every class folder must contain images.")
+
+    val = Path(cfg["val_dir"])
+    annotations = val.parent / "val_annotations.txt"
+    if annotations.exists():
+        expected = validation_annotations(annotations)
+        observed = {}
+        for path in val.rglob("*"):
+            if path.is_file() and path.suffix.lower() in IMAGE_SUFFIXES:
+                key = path.name.casefold()
+                if key in observed:
+                    raise ValueError(f"Duplicate validation image {path.name}.")
+                observed[key] = path.relative_to(val).parts[0]
+        if observed != {key: label for key, (_, label) in expected.items()}:
+            raise ValueError("Validation images do not match their annotations.")
+
+    print(f"Training: {sum(train_counts.values()):,} images in {len(train_counts)} classes.")
+    print(f"Validation: {sum(val_counts.values()):,} images in {len(val_counts)} classes.")
+
+
+if __name__ == "__main__":
+    args = add_config_arguments(argparse.ArgumentParser(description=__doc__)).parse_args()
+    check_data(load_config(args.profile, args.config))

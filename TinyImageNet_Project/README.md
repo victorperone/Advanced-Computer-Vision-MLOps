@@ -1,583 +1,451 @@
-# Modern Computer Vision — SOTA Architectures & Production MLOps
+# Tiny ImageNet training and evaluation
 
-> **Dataset:** Tiny ImageNet · 200 classes · 64 × 64 resolution · 100k training images  
-> **Stack:** TensorFlow 2 / Keras 3 · Python 3.10 · Miniconda  
-> **Hardware tested:** CPU (Core i7 8th gen) and GPU (RTX 3060 12 GB)
+Train and evaluate four Keras architectures on Tiny ImageNet. The project uses
+100,000 training images and 10,000 labeled validation images across 200 classes.
+The official test images are unlabeled and are unused by these commands.
+See [current accuracy results](#current-accuracy-results) for verified checkpoints.
 
----
+## Setup
 
-## Table of Contents
-
-1. [Project Overview](#1-project-overview)
-2. [Repository Structure](#2-repository-structure)
-3. [Quick Start](#3-quick-start)
-4. [Module 1 — Data Engineering](#4-module-1--data-engineering)
-5. [Module 2 — Model Architectures](#5-module-2--model-architectures)
-   - [The Factory Pattern](#51-the-factory-pattern)
-   - [Custom ResNet](#52-custom-resnet)
-   - [EfficientNetV2 & ConvNeXt — Transfer Learning](#53-efficientnetv2--convnext--transfer-learning)
-   - [Vision Transformer — From Scratch](#54-vision-transformer--from-scratch)
-6. [Module 3 — Training Pipeline & MLOps](#6-module-3--training-pipeline--mlops)
-   - [tf.data Pipeline](#61-tfdata-pipeline)
-   - [Augmentation Strategy](#62-augmentation-strategy)
-   - [Optimiser & Loss](#63-optimiser--loss)
-   - [OneCycle Learning Rate](#64-onecycle-learning-rate)
-   - [Callbacks & Experiment Tracking](#65-callbacks--experiment-tracking)
-7. [Module 4 — Fine-Tuning (Two-Phase Transfer Learning)](#7-module-4--fine-tuning-two-phase-transfer-learning)
-8. [Module 5 — Ensemble Inference & TTA](#8-module-5--ensemble-inference--tta)
-9. [Module 6 — Interpretability (Grad-CAM & Attention Rollout)](#9-module-6--interpretability-grad-cam--attention-rollout)
-10. [Module 7 — Evaluation Pipeline](#10-module-7--evaluation-pipeline)
-11. [Results & Expected Accuracy](#11-results--expected-accuracy)
-12. [Configuration Reference](#12-configuration-reference)
-13. [Reproducibility](#13-reproducibility)
-
----
-
-## 1. Project Overview
-
-This repository is a **production-grade image classification pipeline** built entirely from first principles on the Tiny ImageNet benchmark. The goal is not just to achieve high accuracy — it is to demonstrate every engineering discipline a machine learning engineer encounters in industry:
-
-- **Data engineering** — automated dataset validation and tf.data optimisation
-- **Architecture design** — four model families behind a single factory interface
-- **Training engineering** — custom callbacks, OneCycle scheduling, MixUp + CutMix, global reproducibility seeds
-- **Transfer learning** — two-phase freeze/unfreeze protocol with embedded preprocessing
-- **MLOps** — per-run experiment logging, TensorBoard integration, model artefacts named by training regime
-- **Inference engineering** — soft/hard ensemble voting, Test-Time Augmentation (TTA)
-- **Interpretability** — Grad-CAM for CNNs, Attention Rollout for ViT
-
-A recruiter reading this repository should be able to reproduce every result, understand every design decision, and extend any component — all without touching a line of code beyond `config.yaml`.
-
----
-
-## 2. Repository Structure
-
-```
-TinyImageNet_Project/
-│
-├── data/                          # Git-ignored — downloaded separately
-│   └── tiny-imagenet-200/
-│       ├── train/                 # 200 class folders × 500 images each
-│       └── val/
-│           ├── images/            # organised by data_loader.py
-│           └── val_annotations.txt
-│
-├── models/                        # Git-ignored — saved .keras checkpoints
-│   ├── vit_scratch_best.keras
-│   ├── efficientnet_pretrained_best.keras
-│   └── convnext_pretrained_best.keras
-│
-├── logs/
-│   ├── experiment_logs.csv        # master experiment database
-│   ├── *_history_*.csv            # per-run epoch metrics
-│   ├── plots/                     # auto-generated training curves
-│   ├── tensorboard/               # TensorBoard event files
-│   └── evaluation/                # post-training artefacts
-│       └── {model}/
-│           ├── predictions.csv
-│           ├── misclassified_images.csv
-│           ├── hardest_classes.csv
-│           ├── most_confused_pairs.csv
-│           ├── classification_report.txt
-│           ├── confusion_matrix.png
-│           └── gradcam_samples.png
-│
-├── assets/                        # Architecture diagrams (SVG)
-│   ├── vit_architecture.svg
-│   ├── transfer_learning_architecture.svg
-│   └── training_pipeline.svg
-│
-├── src/
-│   ├── __init__.py
-│   ├── utils.py          # load_config, set_global_seed
-│   ├── data_loader.py    # val set reorganisation
-│   ├── models.py         # all four architectures + factory + fine-tune helper
-│   ├── train.py          # main training script
-│   ├── fine_tune.py      # two-phase transfer learning entry-point
-│   ├── ensemble.py       # soft/hard voting + TTA
-│   ├── grad_cam.py       # Grad-CAM + Attention Rollout
-│   ├── evaluation.py     # post-training metrics & artefacts
-│   └── plotting.py       # training curve plots
-│
-├── notebooks/
-│   └── Model_Evaluation_and_Dashboards.ipynb
-│
-├── config.yaml           # all hyperparameters — single source of truth
-├── requirements.txt
-└── README.md
-```
-
----
-
-## 3. Quick Start
-
-### 3.1 Environment setup
+Use Python 3.10 and install the TensorFlow and Keras 2.15 stack used by the
+saved checkpoints.
 
 ```bash
-# 1. Create a Conda environment
-conda create -n vision_portfolio python=3.10 -y
-conda activate vision_portfolio
-
-# 2. Install dependencies
-pip install -r requirements.txt
+python -m venv .venv
+source .venv/bin/activate
+python -m pip install -r requirements.txt
 ```
 
-### 3.2 Download the dataset
+On Linux or WSL2 with an NVIDIA GPU, use the WSL-compatible Windows driver
+and install TensorFlow's CUDA extras in the same environment.
 
 ```bash
-mkdir -p data && cd data
-wget http://cs231n.stanford.edu/tiny-imagenet-200.zip
-unzip tiny-imagenet-200.zip
-cd ..
+python -m pip install "tensorflow[and-cuda]==2.15.*"
+nvidia-smi -L
+python -c 'import tensorflow as tf; print(tf.config.list_physical_devices("GPU"))'
 ```
 
-### 3.3 Reorganise the validation set
-
-The raw dataset ships with 10,000 validation images in a flat directory.
-`image_dataset_from_directory` requires one subfolder per class.
-This is a one-time operation:
+See the [setup guide](Tiny_ImageNet_Setup_Guide.md) for details. If the dataset
+is already installed, run the last command below to verify it. With a fresh
+download, organize validation first.
 
 ```bash
+mkdir -p data
+curl -fL https://cs231n.stanford.edu/tiny-imagenet-200.zip -o data/tiny-imagenet-200.zip
+unzip data/tiny-imagenet-200.zip -d data
 python -m src.data_loader
-# ✅ SUCCESS: Validation folder is now organised by class folders!
-```
-
-Verify with:
-```bash
 python check_data.py
 ```
 
-### 3.4 Train
+The configured paths are `data/tiny-imagenet-200/train/<class>/images/` and
+`data/tiny-imagenet-200/val/images/<class>/`. The organizer uses
+`val_annotations.txt` and can also repair the older notebook's validation
+layout. `check_data.py` checks training and validation class coverage and
+verifies the validation annotations.
+
+## Training
 
 ```bash
-# Laptop — CPU, 1 epoch smoke test (default)
-python -m src.train
-
-# Desktop — switch to desktop profile first:
-# Edit line 53 of src/train.py:  cfg = load_config(profile="desktop")
-python -m src.train
-
-# Two-phase fine-tuning (recommended for best accuracy on desktop)
-python -m src.fine_tune
+python -m src.train --profile laptop         # one-epoch CPU ResNet run
+python -m src.train --profile desktop        # standard 64×64 trainer
+python -m src.fine_tune --profile desktop    # three-phase 224×224 transfer learning
 ```
 
-### 3.5 Evaluate, ensemble, and visualise
+The default CLI profile is `desktop`. Set `model_type` and `pretrained` in
+[config.yaml](config.yaml) to select an architecture. The standard trainer
+supports all four architectures. The fine-tuning entry point accepts
+ImageNet-pretrained EfficientNetV2B0 or ConvNeXtTiny. `--config path/to/config.yaml`
+selects another configuration, and its relative paths resolve from the YAML
+file. You can set `models_dir` and `logs_dir` in a profile to isolate a run.
 
-```bash
-# View training curves live
-tensorboard --logdir logs/tensorboard
-
-# Ensemble inference (soft vote, no TTA)
-python -m src.ensemble
-
-# Ensemble with Test-Time Augmentation (best accuracy, slower)
-python -m src.ensemble --tta
-
-# Generate Grad-CAM saliency maps
-python -m src.grad_cam --model models/efficientnet_pretrained_best.keras
-```
-
----
-
-## 4. Module 1 — Data Engineering
-
-### The flat-directory problem
-
-The Tiny ImageNet training set ships correctly: 200 subfolders, one per class.
-The validation set ships incorrectly: 10,000 images in a single flat directory with a text file (`val_annotations.txt`) mapping each filename to its WordNet ID.
-
-Keras's `image_dataset_from_directory` infers labels from folder names.
-Feeding it a flat directory causes it to treat every image as belonging to the same class named `"images"` — a silent, catastrophic failure.
-
-`src/data_loader.py` parses `val_annotations.txt`, creates the 200 missing subfolders, and migrates every image to its correct location in one automated pass.
-
-### The tf.data pipeline
-
-```
-disk  →  load  →  standardise  →  [cache]  →  augment  →  MixUp/CutMix  →  prefetch  →  GPU
-```
-
-**Pipeline order matters.** Caching before augmentation means the model sees a freshly randomised augmented view of every image each epoch — not the same augmented image replayed from cache. The dataset metadata (`class_names`, `file_paths`) is captured immediately after loading before any `.map()` call strips those attributes from the dataset object.
-
----
-
-## 5. Module 2 — Model Architectures
-
-### 5.1 The Factory Pattern
-
-All four model families are built behind a single `get_model()` interface. Switching architectures requires changing **one word** in `config.yaml`:
-
-```python
-model = get_model(
-    model_name=cfg["model_type"],   # "vit" | "resnet" | "efficientnet" | "convnext"
-    input_shape=(64, 64, 3),
-    num_classes=200,
-    pretrained=cfg["pretrained"],
-    **cfg[f"{cfg['model_type']}_kwargs"],  # arch-specific hyperparams from YAML
-)
-```
-
-### 5.2 Custom ResNet
-
-A four-stage residual network parameterised entirely by `base_filters`.
-
-| Stage | Filters | Stride | Spatial output |
-|-------|---------|--------|----------------|
-| Stem  | 32 / 64 | —      | 64 × 64        |
-| 1     | F       | 1      | 64 × 64        |
-| 2     | 2F      | 2      | 32 × 32        |
-| 3     | 4F      | 2      | 16 × 16        |
-| 4     | 8F      | 2      | 8 × 8          |
-
-Laptop profile: `base_filters=32` (~660 k params).
-Desktop profile: `base_filters=64` (~2.6 M params).
-
-Best use: fast CPU-based debugging and as the scratch-trained baseline.
-
-### 5.3 EfficientNetV2 & ConvNeXt — Transfer Learning
-
-Both backbones embed their own preprocessing as the first layer inside the model graph. The data pipeline always delivers raw `[0, 255]` float32 pixels — no manual normalisation needed, and no risk of accidentally double-scaling pretrained weights.
-
-**Architecture diagram:**
-
-![Transfer learning architecture](assets/transfer_learning_architecture.svg)
-
-**EfficientNetV2B0** uses compound scaling (width × depth × resolution balanced via NAS). Approximately 5.9 M parameters. Best speed-to-accuracy ratio on the RTX 3060.
-
-**ConvNeXtTiny** modernises ResNet using Transformer design principles: 7 × 7 depthwise convolutions, GELU activations, Layer Normalization, inverted bottlenecks. Approximately 28 M parameters. Slightly higher ceiling with a longer training budget.
-
-### 5.4 Vision Transformer — From Scratch
-
-A custom ViT engineered specifically for 64 × 64 images. Three key improvements over the naive implementation:
-
-| Issue in naive ViT | Fix applied |
-|---|---|
-| `key_dim=projection_dim` → attention saturation | Fixed to `key_dim = projection_dim // num_heads` |
-| No depth regularisation | Stochastic depth with linearly increasing rate |
-| Plain `/255` normalisation | ImageNet channel-wise standardisation |
-
-**Architecture diagram:**
+| Model | Input and architecture |
+| --- | --- |
+| ResNet | Scratch SE-ResNet with ImageNet channel standardization |
+| ViT | Scratch transformer with patch embedding, a class token, and stochastic depth |
+| EfficientNetV2B0 | Optional ImageNet weights and built-in raw-pixel preprocessing |
+| ConvNeXtTiny | Optional ImageNet weights and built-in raw-pixel preprocessing |
 
 ![ViT architecture](assets/vit_architecture.svg)
 
-**Why ViT from scratch is hard:** Vision Transformers have no spatial inductive bias. Unlike CNNs which implicitly know neighbouring pixels are related, a ViT must learn spatial structure entirely from data. On 100k images it reaches ~65–72% depending on hyperparameters. For 80%+ you need pretrained weights — use EfficientNet or ConvNeXt with `pretrained: true`.
-
----
-
-## 6. Module 3 — Training Pipeline & MLOps
-
-**Pipeline diagram:**
+The input pipeline loads native images, optionally caches them, and applies
+any upscaling, spatial transforms, and color augmentation. Scratch models
+receive standardized images after augmentation. The standard trainer mixes
+labels with MixUp or CutMix. Validation only applies the model's input
+preprocessing.
 
 ![Training pipeline](assets/training_pipeline.svg)
 
-### 6.1 tf.data Pipeline
+### Transfer learning
 
-The correct pipeline order:
+The default configuration bicubic-upsamples 64×64 images to 224×224. The
+standard desktop profile uses mixed precision for EfficientNet and float32
+for ConvNeXt. The ConvNeXt accuracy-study profiles enable mixed precision.
+Each phase starts from the previous phase's best checkpoint.
 
-```
-image_dataset_from_directory
-    → capture class_names + file_paths  ← do this BEFORE any .map()
-    → normalize_images  (scratch models only)
-    → .cache()          (after normalisation, before augmentation)
-    → augmentation      (re-randomised every epoch because it's post-cache)
-    → MixUp / CutMix    (batch-level, also post-cache)
-    → .prefetch(AUTOTUNE)
-```
+| Phase | Backbone | Training | Default epoch limit |
+| --- | --- | --- | ---: |
+| 1 | Frozen | Spatial and color augmentation with OneCycle | 20 |
+| 2a | Last 200 EfficientNet layers or all ConvNeXt layers | Spatial and color augmentation with learning-rate warmup | 30 |
+| 2b | Same as 2a | Adds MixUp or CutMix and reduces LR on plateaus | 80 |
 
-### 6.2 Augmentation Strategy
+![Transfer learning architecture](assets/transfer_learning_architecture.svg)
 
-**Spatial / colour augmentation** (Keras Sequential pipeline):
+With caching enabled, the phases share one native-resolution cache for each
+split. The raw tensors occupy about 5 GiB for the full dataset, plus
+prefetch, shuffle, and training overhead. Caching is disabled by default.
 
-| Transform | Parameter | Rationale |
-|---|---|---|
-| `RandomFlip` | horizontal | Near-zero cost, most reliable gain |
-| `RandomRotation` | ±10° | Real photos aren't always level |
-| `RandomZoom` | ±10% | Scale invariance |
-| `RandomTranslation` | ±10% | Position invariance |
-| `RandomBrightness` | ±20% | Lighting invariance |
-| `RandomContrast` | ±15% | Camera response invariance |
+### Checkpoints and logs
 
-**Batch-level augmentation** (applied post-cache):
+Each run keeps its own checkpoints in `models/runs/<run_id>/`. The fine-tuning
+run selects the best validation checkpoint across the three phases. The
+published filenames are `<architecture>_<regime>_best.keras` for standard
+training and `<architecture>_finetuned_best.keras` for transfer learning.
+Before replacing an existing published checkpoint, the trainer compares
+validation scores on the same data. A published legacy checkpoint that is
+replaced remains available under `models/archive/`.
 
-- **MixUp** (alpha=0.4): $mixed_x = λ·x_i + (1−λ)·x_j$ — smoother global decision boundaries
-- **CutMix** (alpha=1.0): paste a rectangular crop from one image onto another — forces classification from partial views
-- Applied 50/50 at random each batch — the DeiT approach
-
-### 6.3 Optimiser & Loss
-
-```python
-AdamW(learning_rate=cfg["learning_rate"], weight_decay=1e-4, clipnorm=1.0)
-CategoricalCrossentropy(label_smoothing=0.1)
-```
-
-- **AdamW** correctly decouples L2 weight decay from the adaptive gradient update (unlike Adam + L2 regularisation)
-- **`clipnorm=1.0`** prevents exploding gradients — critical for ViT in early epochs
-- **Label smoothing** turns hard targets `[1, 0, 0…]` into soft targets `[0.9, 0.0005…]`, reducing overconfidence and improving calibration
-
-### 6.4 OneCycle Learning Rate
-
-A custom Keras callback implements the 1-Cycle policy:
-
-```
-epoch 0 ──────────────────────────────────────────── epoch N
-│        30% linear warmup       │   70% cosine decay        │
-│   LR: 0 → max_lr               │   LR: max_lr → ~0         │
-```
-
-Warmup prevents large early gradient updates that derail weight initialisation. Cosine decay provides a smooth final descent. The combination converges faster and to a better minimum than a fixed learning rate.
-
-### 6.5 Callbacks & Experiment Tracking
-
-| Callback | What it does |
-|---|---|
-| `GlobalCheckpoint` | Reads historical best from `experiment_logs.csv`; only overwrites `.keras` file when a true new record is set |
-| `EarlyStopping` | Monitors `val_accuracy`; restores best weights on trigger |
-| `OneCycleScheduler` | Step-level LR schedule (not epoch-level) |
-| `ExperimentTracker` | Appends one row per run to `experiment_logs.csv` — model, regime, all hyperparameters, best metrics, training duration |
-| `DynamicHistoryLogger` | Saves full per-epoch CSV + auto-generates accuracy/loss plots |
-| `TensorBoard` | Live training curves, weight histograms |
-
-Model files are named `{arch}_{regime}_best.keras` — e.g. `vit_scratch_best.keras` and `efficientnet_pretrained_best.keras` — so scratch and pretrained runs never overwrite each other.
-
----
-
-## 7. Module 4 — Fine-Tuning (Two-Phase Transfer Learning)
-
-`src/fine_tune.py` implements the industry-standard two-phase protocol:
-
-### Phase 1 — Head Only (≈ 10 epochs)
-
-```python
-set_backbone_trainable(model, trainable=False)
-model.compile(optimizer=AdamW(lr=1e-3), ...)
-model.fit(train_ds, epochs=10)
-```
-
-The entire pretrained backbone is frozen. Only the new Dense classification head trains. This teaches the head to work with ImageNet features without destroying them. Learning rate can be high here because the backbone is protected.
-
-### Phase 2 — Partial Unfreeze (≈ 20–40 epochs)
-
-```python
-set_backbone_trainable(model, trainable=True, num_layers_to_unfreeze=30)
-model.compile(optimizer=AdamW(lr=1e-4, clipnorm=1.0), ...)   # 10× lower LR
-model.fit(train_ds, epochs=cfg["epochs"])
-```
-
-The last 30 backbone layers are unfrozen. The entire model now adapts slowly to Tiny ImageNet. The 10× lower learning rate is essential — too high and you cause **catastrophic forgetting**: the ImageNet features disappear and accuracy collapses.
-
-`set_backbone_trainable()` in `src/models.py` handles the freeze/unfreeze logic generically for both EfficientNet and ConvNeXt.
-
----
-
-## 8. Module 5 — Ensemble Inference & TTA
-
-`src/ensemble.py` auto-discovers all `.keras` files in `models/` and combines them.
-
-### Soft voting (recommended)
-
-Average the softmax probability vectors across all models, then argmax:
-
-```python
-avg_probs = np.stack(prob_matrices, axis=0).mean(axis=0)
-predictions = np.argmax(avg_probs, axis=1)
-```
-
-Soft voting outperforms hard voting because it preserves confidence information — a model that is 90% confident overrides one that is 51% confident.
-
-### Hard voting
-
-Each model casts a vote for its top-1 class. Tied classes are broken by average probability.
-
-### Test-Time Augmentation (TTA)
-
-For each image, six augmented views are run through the model and the resulting probability vectors are averaged:
-
-| View | Transform |
-|---|---|
-| 0 | Original |
-| 1 | Horizontal flip |
-| 2 | Centre crop (90%) |
-| 3 | Top-left crop (85%) |
-| 4 | Top-right crop (85%) |
-| 5 | Bottom-centre crop (85%) |
-
-Only geometric transforms are used at test time (no colour jitter) — the goal is stable, reproducible predictions.
-
-### Commands
+To compare existing fine-tuning checkpoints and publish the strongest one
+without starting training, run the selector.
 
 ```bash
-python -m src.ensemble                 # soft vote, no TTA
-python -m src.ensemble --tta           # soft vote + TTA  ← best accuracy
-python -m src.ensemble --method hard   # hard (majority) vote
+python -m src.fine_tune --select-existing
 ```
 
-**Expected gains over best single model:**
-
-| Technique | Gain |
-|---|---|
-| 2-model soft ensemble | +1–2 pp |
-| 3-model soft ensemble | +1.5–3 pp |
-| TTA alone (6 views) | +0.5–1 pp |
-| TTA + ensemble | +2–4 pp |
-
----
-
-## 9. Module 6 — Interpretability (Grad-CAM & Attention Rollout)
-
-`src/grad_cam.py` generates saliency maps — visualisations of which pixels caused each prediction.
-
-### Grad-CAM (for CNN models)
-
-1. Record activations of the last convolutional layer during a forward pass
-2. Compute the gradient of the predicted class score w.r.t. those activations
-3. Global-average-pool the gradients → one importance weight per channel
-4. Weight-sum the channels → raw heatmap
-5. ReLU (keep only positive contributions) → upsample to image size
-
-`find_last_conv_layer()` recurses into sub-models automatically, so it works for both the scratch ResNet and the pretrained EfficientNet/ConvNeXt backbones.
-
-### Attention Rollout (for ViT)
-
-Grad-CAM is undefined for ViT — there are no 2D feature maps. Attention Rollout (Abnar & Zuidema, 2020):
-
-1. Extract attention weight matrices from every Transformer block
-2. Add the identity matrix (models the residual connection)
-3. Normalise row-wise
-4. Multiply all matrices together in sequence
-5. Row 0 (the [CLS] token) shows which patches the model attended to
-
-### Commands
+Both trainers write per-epoch CSVs, learning curves, experiment summaries,
+TensorBoard logs, and detailed validation reports for the current run's best
+checkpoint.
 
 ```bash
-# 5 random validation images from a ResNet:
-python -m src.grad_cam --model models/resnet_scratch_best.keras
-
-# Specific image, EfficientNet:
-python -m src.grad_cam \
-    --model models/efficientnet_pretrained_best.keras \
-    --image data/tiny-imagenet-200/val/images/n01443537/val_0.JPEG
-
-# Control number of random samples:
-python -m src.grad_cam --model models/vit_scratch_best.keras --num-random 10
+tensorboard --logdir logs/tensorboard
 ```
 
-Output is saved to `logs/evaluation/{model_name}/gradcam_samples.png`.
+## Evaluation, ensembles, and saliency
 
----
-
-## 10. Module 7 — Evaluation Pipeline
-
-`src/evaluation.py` runs automatically after every training session and writes the following artefacts to `logs/evaluation/{model_name}/`:
-
-| File | Contents |
-|---|---|
-| `predictions.csv` | true label, predicted label, confidence for every val image |
-| `misclassified_images.csv` | wrong predictions sorted by confidence (highest-confidence mistakes first) |
-| `hardest_classes.csv` | per-class accuracy, sorted ascending |
-| `most_confused_pairs.csv` | most frequent (true → predicted) misclassification pairs |
-| `classification_report.txt` | per-class precision, recall, F1 (sklearn) |
-| `confusion_matrix.png` | 200 × 200 heatmap |
-
-The `UndefinedMetricWarning` from sklearn on precision for classes with zero predictions is expected and benign — it is suppressed with `zero_division=0` in full runs.
-
----
-
-## 11. Results & Expected Accuracy
-
-| Model | Training regime | Val accuracy |
-|---|---|---|
-| Custom ResNet | Scratch (laptop, 1 epoch) | ~0.5% (random — expected) |
-| Custom ResNet | Scratch (desktop, full) | ~55–62% |
-| Improved ViT | Scratch (desktop, full) | ~65–72% |
-| EfficientNetV2B0 | Pretrained + fine-tuned | **82–87%** |
-| ConvNeXtTiny | Pretrained + fine-tuned | **81–86%** |
-| Ensemble (EfficientNet + ConvNeXt + TTA) | — | **~85–90%** |
-
-> All numbers are estimates on the canonical Tiny ImageNet validation split.
-> Exact figures depend on the number of training epochs and random seed.
-
----
-
-## 12. Configuration Reference
-
-`config.yaml` is the single source of truth for all hyperparameters.
-Change `model_type` and `pretrained` to switch architectures.
-Change the profile string in `src/train.py` line 53 to switch hardware targets.
-
-```yaml
-dataset:
-  img_size: 64
-  num_classes: 200
-  train_dir: "data/tiny-imagenet-200/train"
-  val_dir:   "data/tiny-imagenet-200/val"
-  seed: 42              # global RNG seed — all four generators
-
-laptop:
-  model_type: "vit"     # vit | resnet | efficientnet | convnext
-  pretrained: false
-  use_gpu: false
-  cache_dataset: false  # set true only if ≥14 GB free RAM
-  batch_size: 16
-  epochs: 1             # smoke test
-  patience: 2
-  learning_rate: 0.001
-  max_lr: 0.003
-  weight_decay: 1.0e-4
-  label_smoothing: 0.1
-  vit_kwargs:
-    patch_size: 8
-    projection_dim: 32
-    num_heads: 4         # key_dim = 32/4 = 8
-    transformer_layers: 2
-    dropout_rate: 0.2
-  resnet_kwargs:
-    base_filters: 32
-  efficientnet_kwargs:
-    dropout_rate: 0.2
-  convnext_kwargs:
-    dropout_rate: 0.2
-
-desktop:
-  model_type: "efficientnet"
-  pretrained: true       # CRITICAL for 80%+ accuracy
-  use_gpu: true
-  cache_dataset: true
-  batch_size: 128
-  epochs: 50
-  patience: 10
-  learning_rate: 0.0005
-  max_lr: 0.005
-  weight_decay: 1.0e-4
-  label_smoothing: 0.1
-  efficientnet_kwargs:
-    dropout_rate: 0.4
-  convnext_kwargs:
-    dropout_rate: 0.4
-  vit_kwargs:
-    patch_size: 8
-    projection_dim: 128
-    num_heads: 8         # key_dim = 128/8 = 16
-    transformer_layers: 8
-    dropout_rate: 0.4
-  resnet_kwargs:
-    base_filters: 64
+```bash
+python -m src.evaluation --model models/efficientnet_finetuned_best.keras
+python -m src.ensemble --tta
+python -m src.ensemble --method hard --model models/resnet_scratch_best.keras --model models/efficientnet_finetuned_best.keras
+python -m src.grad_cam --model models/efficientnet_finetuned_best.keras
 ```
 
----
+Evaluation reports top-1 and top-5 validation accuracy and writes predictions,
+misclassifications, per-class scores, a classification report, and a confusion
+matrix. The default ensemble evaluates discovered candidates on validation
+and includes one checkpoint per architecture. Repeat `--model` to choose
+members explicitly. The ensemble supports soft probability averaging and
+hard voting, with six optional geometric views per member. Saliency uses
+Grad-CAM for CNNs and attention rollout for ViT.
 
-## 13. Reproducibility
+[Model evaluation notebook](notebooks/Model_Evaluation_and_Dashboards.ipynb)
+reads the same dataset and checkpoints. It displays training histories,
+classification and calibration metrics, per-class accuracy, and inference
+timings.
 
-This project is designed to be fully reproducible:
+## Hyperparameter search
 
-```python
-# src/utils.py — set_global_seed() pins all four RNG sources
-random.seed(seed)           # Python built-in
-np.random.seed(seed)        # NumPy
-keras.utils.set_random_seed(seed)   # TensorFlow + Keras
-os.environ["PYTHONHASHSEED"] = str(seed)
+```bash
+python -m src.hyperparameter_search --model resnet --trials 30 --epochs 10
 ```
 
-Called automatically on every run. The seed is stored in `config.yaml` under `dataset.seed` and logged in every row of `experiment_logs.csv`.
+Optuna uses the preprocessing and model settings for the selected architecture.
+It stores the study in `optuna.db` by default and can prune trials using
+intermediate validation accuracy. The configured seed covers Python, NumPy,
+TensorFlow, and dataset shuffling. GPU results can still vary between runs.
 
-> **GPU caveat:** cuDNN parallel reductions (e.g. conv backward pass) remain non-deterministic even with a fixed seed. This is a known TF/cuDNN limitation. For full GPU determinism use `tf.config.experimental.enable_op_determinism()` at the cost of ~10–30% training slowdown. CPU runs are fully deterministic.
 
-To reproduce a specific result: check `experiment_logs.csv` for the run's `seed`, `Profile`, `Model`, `Pretrained`, and all hyperparameter columns, then replicate those in `config.yaml`.
+## Current accuracy results
+
+The study is in progress as of 30 November 2026. These scores use one view per
+image on the same 10,000 labeled images in the official Tiny ImageNet
+validation split. The earlier scores come from re-evaluating the archived
+checkpoints with the same evaluation pipeline. Architecture settings and
+training recipes vary across those archived runs.
+
+| Model or variant | Earlier top-1 | Best verified top-1 | Top-5 | Published checkpoint |
+| --- | ---: | ---: | ---: | --- |
+| EfficientNetV2B0, classifier refit | 82.22% | **82.51%** | 95.21% | `models/efficientnet_finetuned_best.keras` |
+| ConvNeXtTiny, adaptation and full-data classifier refit | 43.61% | **86.42%** | 96.66% | `models/convnext_finetuned_best.keras` |
+| SE-ResNet, scratch | 31.75% | **56.95%** | 78.41% | `models/resnet_scratch_best.keras` |
+| SE-ResNet, distilled | 31.75% scratch | **61.12%** | 82.64% | `models/resnet_scratch_distilled_best.keras` |
+| ViT, DeiT III Small transfer and classifier refit | — | **87.43%** | 96.51% | `models/vit_pretrained_best.keras` |
+| ViT, native 64×64 scratch, epoch 16 snapshot | 11.34% | **27.63%** | 53.99% | `models/vit_scratch_best.keras` |
+
+- **EfficientNetV2B0.** The fresh transfer baseline scored 81.36% on development
+  and 81.59% on official validation. Refitting its classifier yielded
+  82.07% and 82.04%, respectively. A separate 11-epoch classifier refit on all
+  100,000 training images used the archived EfficientNet backbone and reached
+  82.51% official top-1. The 0.29-point gain amounts to 29 more correct
+  predictions. The paired bootstrap 95% interval was −0.11 to +0.69 points,
+  so the gain needs replication across seeds.
+- **ConvNeXtTiny.** The frozen ImageNet-1K probe reached 81.43% development
+  and 80.91% official top-1. Full-backbone adaptation peaked at 84.70% on
+  both splits after one epoch. As adaptation continued, development accuracy
+  fell to 79.68% by epoch 11. Refitting only the head of the retained epoch-1
+  model reached 86.60% on development and 86.29% on official validation, a
+  1.59-point official gain over full adaptation alone. The nine-epoch refit on
+  all 100,000 training images reached 86.42%, 13 more correct predictions than
+  the development refit. Its paired 95% interval was −0.13 to +0.39 points.
+- **SE-ResNet.** The width-48 scratch model trained for 75 epochs and peaked
+  at 57.24% development top-1. Official top-1 rose to 58.38% at distillation
+  epoch 10 and 59.61% at epoch 14. Epoch 28 reached 60.84% on development
+  and 61.12% on official validation, 4.17 points above the completed scratch
+  run. The active run reached 61.70% on development at epoch 34. The teacher
+  is the frozen ConvNeXt checkpoint.
+- **ViT.** DeiT III Small uses ImageNet-1K pretraining, 12 blocks of width
+  384, 16×16 patches, and 224×224 inputs. Its frozen probe reached 80.41%
+  development and 79.81% official top-1. Full adaptation reached 86.50%
+  development and 86.54% official after one epoch. Development fell to
+  81.11% by the end of warmup, and early stopping retained the epoch-1 model
+  after 11 epochs. A classifier-only refit raised development to 87.72% and
+  official top-1 to 87.43%. The two-epoch refit on all original training images
+  scored 87.37% top-1 and 96.60% top-5, so the development refit remains the
+  top-1 incumbent. The native model uses 64×64 inputs, 8×8 patches, and 8
+  blocks of width 192. Its epoch-16 scratch snapshot reached 28.45% on
+  development and 27.63% on official validation. Scratch training continues,
+  with distillation scheduled after it.
+
+### Published comparisons
+
+| Study | Tiny ImageNet top-1 | Training setup |
+| --- | ---: | --- |
+| [Which Backbone to Use, Table 4](https://arxiv.org/html/2406.05612v3#S6.T4) | 83.42% ConvNeXt-Tiny and 81.35% EfficientNetV2-S | The study fine-tunes pretrained backbones and uses the larger V2-S EfficientNet variant. |
+| [Vision Transformers in 2022, Table 2](https://arxiv.org/html/2205.10660#S3.T2) | 87.29% distilled DeiT-Base | The study uses an 87M-parameter model and 384×384 inputs. Local DeiT III Small uses about 22M parameters and 224×224 inputs. |
+| [ICLR 2026 distillation study, Table 4](https://openreview.net/pdf?id=YZGBnZbMYN) | 58.47% scratch, 62.40% deterministic distillation, 64.77% Bayesian distillation | The study uses a ResNet-18 student and a ResNet-34 teacher. |
+
+Each paper uses its own training and checkpoint-selection protocol. These
+figures provide context for the local results.
+
+### Remaining experiments
+
+1. Finish the first SE-ResNet distillation and score its development-selected
+   checkpoint. The completed initial DeiT III run retained the verified
+   checkpoint above.
+2. Compare scratch and distilled native 64×64 ViT. Choose the frozen teacher
+   from the transfer runs using development accuracy.
+3. Compare clean and mixed-label EfficientNet polish from the same checkpoint.
+   Also test frozen Batch Normalization and gentler augmentation with cosine
+   decay. [Keras transfer learning guide](https://keras.io/guides/transfer_learning/)
+4. Continue ConvNeXt and DeiT III at `2e-5` from their best adaptation
+   checkpoints. The classifier-only branches use the same starting checkpoints.
+   The development refits reached 86.29% (ConvNeXt) and 87.43% (DeiT III) on
+   official validation. The fixed-budget full-data refits reached 86.42%
+   (ConvNeXt) and 87.37% (DeiT III). Both comparisons are complete.
+5. Repeat SE-ResNet distillation from scratch weights with a `2e-4` peak learning
+   rate and the strongest available development teacher. This branch tests the
+   combined teacher and schedule change.
+6. Compare compatible weight averages on development, then score the selected
+   checkpoints on official validation. The published incumbent is retained when
+   a candidate scores lower. [Model soups](https://proceedings.mlr.press/v162/wortsman22a.html)
+
+After these comparisons, repeat the leading recipes on additional seeds to
+measure training variability. This matters most for EfficientNet's small gain.
+A full-data refit can use an epoch count chosen before official evaluation, as
+in the current EfficientNet result.
+
+## Reproducing the accuracy study
+
+[optimization.yaml](optimization.yaml) contains the model, input, augmentation,
+optimizer, and early-stopping settings. Seed 42 defines a 90,000-image training
+and 10,000-image development split drawn from the original training set.
+`data/tiny-imagenet-dev42/manifest.csv` records 450 training and 50 development
+images per class. Training and checkpoint selection use development data.
+Official validation has been used for interim audits and publication
+comparisons, so the reported figures reflect multiple benchmark comparisons.
+
+The study uses WSL2 on Windows 11 with a 12 GB RTX 3060. Its profiles require a
+CUDA-visible GPU, use mixed precision, disable dataset caching, and limit
+TensorFlow input-pipeline autotuning memory. Each profile writes to its own
+subdirectories of `models/optimization/` and `logs/optimization/`.
+
+```bash
+python -m src.splits
+python -m src.fine_tune --config optimization.yaml --profile efficientnet
+python -m src.train --config optimization.yaml --profile resnet
+python -m src.train --config optimization.yaml --profile vit
+```
+
+### ConvNeXtTiny
+
+For ConvNeXt, a linear probe trains the classifier on features from the
+frozen ImageNet backbone. Use its checkpoint as the starting point for
+full adaptation.
+
+```bash
+python -m src.linear_probe --config optimization.yaml --profile convnext \
+  --output models/optimization/convnext-linear-probe/linear_probe.keras
+python -m src.fine_tune --config optimization.yaml --profile convnext --phase p2a \
+  --initialize models/optimization/convnext-linear-probe/linear_probe.keras
+```
+
+The `convnext-gentle` profile continues full-backbone adaptation from the
+best development checkpoint, with a peak learning rate of `2e-5`.
+
+```bash
+python -m src.fine_tune --config optimization.yaml --profile convnext-gentle --phase p2a \
+  --initialize models/optimization/convnext/convnext_finetuned_best.keras
+```
+
+### EfficientNetV2B0
+
+For the matched EfficientNet polish experiment, set `PHASE2A_CHECKPOINT` to
+`models/optimization/efficientnet/runs/<run_id>/p2a_best.keras`. Both profiles
+start from that file and use the same training budget.
+
+```bash
+python -m src.fine_tune --config optimization.yaml --profile efficientnet-clean --phase p2b --initialize "$PHASE2A_CHECKPOINT"
+python -m src.fine_tune --config optimization.yaml --profile efficientnet-mixed --phase p2b --initialize "$PHASE2A_CHECKPOINT"
+```
+
+The Batch Normalization comparisons start from the same Phase 1 checkpoint.
+Set `PHASE1_CHECKPOINT` to
+`models/optimization/efficientnet/runs/<run_id>/p1_best.keras`.
+
+```bash
+python -m src.fine_tune --config optimization.yaml --profile efficientnet-bn \
+  --phase p2a --initialize "$PHASE1_CHECKPOINT"
+python -m src.fine_tune --config optimization.yaml --profile efficientnet-gentle \
+  --phase p2a --initialize "$PHASE1_CHECKPOINT"
+```
+
+With the standard desktop profile configured for the original 100,000-image
+training directory and EfficientNetV2B0, the fixed-budget refit starts from
+the archived transfer checkpoint and fits its classifier for 11 epochs. The
+official validation images are evaluated after fitting.
+
+```bash
+python -m src.linear_probe --profile desktop --fixed-epochs --epochs 11 \
+  --initialize models/optimization/baselines/checkpoints/efficientnet_finetuned_best.keras \
+  --output models/optimization/efficientnet-full-refit/reproduced.keras
+```
+
+### DeiT III Small and native ViT
+
+The `vit-deit` profile initializes the Keras transformer from published
+weights and first trains a new 200-class head. The conversion was checked
+against the matching PyTorch network with a maximum absolute probability
+difference of `6.4e-7`. The `vit` profile trains the separate native-resolution
+transformer from scratch. [DeiT III Small ImageNet-1K weights](https://huggingface.co/timm/deit3_small_patch16_224.fb_in1k)
+
+```bash
+mkdir -p models/optimization/pretrained
+curl -fL https://huggingface.co/timm/deit3_small_patch16_224.fb_in1k/resolve/main/model.safetensors \
+  -o models/optimization/pretrained/deit3_small_patch16_224_in1k.safetensors
+sha256sum models/optimization/pretrained/deit3_small_patch16_224_in1k.safetensors
+python -m src.linear_probe --config optimization.yaml --profile vit-deit \
+  --output models/optimization/vit-deit-linear-probe/linear_probe.keras
+python -m src.train --config optimization.yaml --profile vit-deit \
+  --initialize models/optimization/vit-deit-linear-probe/linear_probe.keras
+```
+
+The downloaded weights have SHA-256
+`bd92e16e57f6c81452ab795c9578bbdd2bd31b6df601964d7df697d5dd8fe974`.
+
+The lower-rate `vit-deit-gentle` profile starts from the best full-backbone
+development checkpoint.
+
+```bash
+python -m src.train --config optimization.yaml --profile vit-deit-gentle \
+  --initialize models/optimization/vit-deit/vit_pretrained_best.keras
+```
+
+### Classifier refits and distillation
+
+Set `CONVNEXT_CHECKPOINT` and `DEIT_CHECKPOINT` to the same checkpoints that
+start the lower-rate branches. Both classifier refits start from the existing
+head, freeze the backbone, and try up to 24 epochs at `1e-3`. Development
+accuracy chooses between the original and refitted heads. Rerunning a refit
+replaces its checkpoint atomically and preserves any previously published alias.
+
+```bash
+python -m src.linear_probe --config optimization.yaml --profile convnext-head-refit \
+  --initialize "$CONVNEXT_CHECKPOINT" \
+  --output models/optimization/convnext-head-refit/convnext_head_refit.keras
+python -m src.linear_probe --config optimization.yaml --profile vit-deit-head-refit \
+  --initialize "$DEIT_CHECKPOINT" \
+  --output models/optimization/vit-deit-head-refit/vit_pretrained_best.keras
+```
+
+The development refits selected 9 epochs for ConvNeXt and 2 for DeiT III.
+The full-data branches start from those same trained backbones and heads,
+use fixed epoch counts, and fit on all 100,000 original training images.
+Official validation is scored after fitting. Teacher selection continues to
+use checkpoints with valid development scores from the 90,000-image runs.
+
+```bash
+python -m src.linear_probe --config optimization.yaml --profile convnext-full-refit \
+  --fixed-epochs --epochs 9 --initialize "$CONVNEXT_CHECKPOINT" \
+  --output models/optimization/convnext-full-refit/convnext_finetuned_best.keras
+python -m src.linear_probe --config optimization.yaml --profile vit-deit-full-refit \
+  --fixed-epochs --epochs 2 --initialize "$DEIT_CHECKPOINT" \
+  --output models/optimization/vit-deit-full-refit/vit_pretrained_best.keras
+```
+
+For knowledge distillation, set `TEACHER_CHECKPOINT` to the best compatible
+checkpoint on the same development split and `STUDENT_CHECKPOINT` to the
+student checkpoint being refined. To reproduce the first SE-ResNet distillation
+run, use `models/convnext_adapted_snapshot_best.keras` as teacher and
+`models/optimization/resnet/resnet_scratch_best.keras` as student. The models
+see the same augmented image at their respective input sizes. The objective
+combines label cross-entropy with temperature-scaled distillation loss.
+The saved file contains a standalone student classifier.
+
+```bash
+python -m src.train --config optimization.yaml --profile resnet-distilled \
+  --teacher "$TEACHER_CHECKPOINT" --initialize "$STUDENT_CHECKPOINT"
+```
+
+Use `resnet-distilled-gentle` to repeat distillation from the same scratch
+checkpoint with a lower peak learning rate of `2e-4`. Use `vit-distilled` with
+`models/optimization/vit/vit_scratch_best.keras` for the native ViT student.
+
+### Monitoring and evaluation
+
+Use `python -m src.evaluation --model "$CHECKPOINT"` to score the final
+checkpoint on the official validation set.
+
+| Local path | Contents |
+| --- | --- |
+| `logs/optimization/verified_checkpoints.csv` | Independently scored checkpoints, archived baselines, and interim snapshots |
+| `logs/optimization/<profile>/` | Training logs, epoch histories, plots, and development reports |
+| `models/optimization/<profile>/runs/<run_id>/run_config.yaml` | Resolved settings and source checkpoints for a run |
+| `logs/optimization/campaign.log` | Stage progress for the local `tmux` campaign |
+| `logs/optimization/head-refits.log` | Progress and development scores for the ConvNeXt and DeiT III classifier refits |
+| `logs/optimization/official_results.csv` | Final report generated after the queued experiments |
+
+The dataset, checkpoints, local runner, and generated outputs under
+`logs/optimization/` are Git-ignored. The commands above reproduce the
+individual stages from the project source. On the current machine, `tmux ls`
+shows the active campaign and follow-up session. A retry skips profiles with
+completed checkpoints and logs. Interrupted stages without a completed result
+start over.
+
+## Regression tests
+
+```bash
+python -m unittest discover -s tests -v
+```
+
+All 11 regression tests passed during this study. GPU smoke checks covered
+mixed-precision ConvNeXt initialization, classifier probing, and training with
+a frozen teacher. An actual distilled checkpoint also reloaded through the
+ordinary inference code as a standalone 200-class classifier.
+
+The regression suite covers the development split manifest, validation layout
+repair, class and path validation, augmentation precision, checkpoint
+publication and archival, preservation of published aliases across refits,
+legacy checkpoint loading, experiment CSV compatibility, ViT serialization
+and attention rollout, and ensemble tie handling.
+
+## Historical validation results
+
+| Model or phase | Best recorded top-1 |
+| --- | ---: |
+| EfficientNetV2B0 Phase 2a, 224×224 | 82.22% |
+| EfficientNetV2B0 Phase 2b, 224×224 | 81.51% |
+| ConvNeXtTiny | 44.05% |
+| Scratch ResNet | 31.75% |
+| Scratch ViT | 11.34% |
+
+The EfficientNet Phase 2a score was recorded in local TensorBoard artifacts.
+The other scores are in the tracked [experiment history](logs/experiment_logs.csv).
+These are validation scores from earlier runs.

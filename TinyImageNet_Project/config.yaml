@@ -1,25 +1,13 @@
-# config.yaml  —  v5
-# ===========================================================================
-# KEY CHANGE from v4: images are upscaled to 224×224 inside the pipeline.
-# batch_size reduced from 128 → 64 because 224×224 images use 12× more VRAM
-# than 64×64.  RTX 3060 12GB handles batch_size=64 at 224×224 comfortably.
-#
-# val_dir MUST point to the organised subfolder (200 class folders).
-# ===========================================================================
-
 dataset:
-  img_size: 64                               # Native Tiny ImageNet resolution
+  img_size: 64
   num_classes: 200
-  train_dir: "data/tiny-imagenet-200/train"
-  val_dir:   "data/tiny-imagenet-200/val/images"
+  train_dir: data/tiny-imagenet-200/train
+  val_dir: data/tiny-imagenet-200/val/images
   seed: 42
 
-
-# ===========================================================================
-# LAPTOP PROFILE — CPU, 1 epoch smoke test only
-# ===========================================================================
+# Select with --profile laptop for a one-epoch CPU smoke test.
 laptop:
-  model_type: "resnet"
+  model_type: resnet
   pretrained: false
   use_gpu: false
   cache_dataset: false
@@ -43,63 +31,45 @@ laptop:
   convnext_kwargs:
     dropout_rate: 0.2
 
-
-# ===========================================================================
-# DESKTOP PROFILE — RTX 3060 12 GB, Core i7 12th gen, 32 GB DDR5
-#
-# HOW TO RUN:
-# ──────────────────────────────────────────────────────────────────────────
-# 1. EfficientNet (best accuracy/speed):
-#    model_type: "efficientnet", pretrained: true
-#    python -m src.fine_tune
-#    Expected: Phase1=62–72%  Phase2a=72–80%  Phase2b=75–83%
-#
-# 2. ConvNeXt:
-#    model_type: "convnext", pretrained: true
-#    python -m src.fine_tune
-#    Expected: Phase1=58–68%  Phase2a=68–76%  Phase2b=72–80%
-#
-# 3. ResNet from scratch (train.py, not fine_tune.py):
-#    model_type: "resnet", pretrained: false
-#    python -m src.train
-#    Expected: 55–65%  (SE-ResNet, full 200-epoch budget)
-#
-# 4. Ensemble all trained models:
-#    python -m src.ensemble --tta
-#    Expected: +2–5 pp over best single model
-#
-# WHY batch_size=64 (was 128):
-#    224×224×3 images use 12.25× more VRAM than 64×64×3.
-#    batch_size=128 at 224×224 requires ~10 GB VRAM activation memory.
-#    batch_size=64 fits comfortably in 12 GB with headroom for gradients.
-# ===========================================================================
+# Default profile. Use src.fine_tune for ImageNet transfer learning.
 desktop:
-  model_type: "efficientnet"
+  model_type: efficientnet
   pretrained: true
   use_gpu: true
-  cache_dataset: false       # 32 GB RAM — cache 224×224 images (~18 GB needed)
-
-  # ── Training budget ───────────────────────────────────────────────────────
-  batch_size: 64            # REDUCED from 128 — 224×224 images need more VRAM
-  epochs: 80                # Phase 2b budget (early stopping cuts this short)
-  patience: 15              # EarlyStopping patience — more generous at 224×224
+  # Cache only native-resolution tensors, about 5 GiB plus pipeline overhead
+  # for all 110,000 images. The cache is shared across fine-tuning phases.
+  cache_dataset: false
+  batch_size: 64
+  epochs: 80
+  patience: 15
   learning_rate: 0.0005
   max_lr: 0.005
   weight_decay: 1.0e-4
   label_smoothing: 0.1
 
-  efficientnet_kwargs:
-    dropout_rate: 0.3       # 224×224 gives richer features; 0.3 prevents overfit
+  # Fine-tuning only. epochs and patience above apply to Phase 2b.
+  fine_tune_img_size: 224
+  head_epochs: 20
+  head_patience: 8
+  adapt_epochs: 30
+  adapt_patience: 10
+  adapt_warmup_epochs: 5
+  adapt_lr: 1.0e-4
+  polish_lr: 3.0e-5
+  fine_tune_weight_decay: 1.0e-5
+  plateau_patience: 10
+  # Default unfreezing: last 200 EfficientNet layers or all ConvNeXt layers.
+  # Set unfreeze_layers here to override that choice.
 
+  efficientnet_kwargs:
+    dropout_rate: 0.3
   convnext_kwargs:
     dropout_rate: 0.25
-
   vit_kwargs:
     patch_size: 8
     projection_dim: 64
     num_heads: 8
     transformer_layers: 6
     dropout_rate: 0.3
-
   resnet_kwargs:
     base_filters: 64

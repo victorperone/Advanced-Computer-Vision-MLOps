@@ -1,36 +1,7 @@
-"""
-models.py  —  v3
-=================
+"""Model builders and compatibility with historical Keras checkpoints."""
 
-Architecture definitions with all dtype and preprocessing fixes applied.
-
-Changes vs previous version
------------------------------
-1.  build_convnext():
-    Cast input to float32 BEFORE Rescaling.
-    ConvNeXtTiny uses Layer Normalization (not Batch Norm).  LN does NOT
-    maintain float32 accumulators — the entire forward pass runs in the
-    dtype of the input.  Under mixed_float16 the input arrives as float16.
-    float16 LN saturates activations at ~19% accuracy.  Explicit cast fixes.
-
-2.  build_efficientnet():
-    Cast input to float32 BEFORE preprocess_input.
-    EfficientNet's preprocess_input does channel-wise subtraction.
-    Under float16 the subtraction can underflow or saturate.  Explicit
-    float32 cast prevents this.
-
-3.  build_baseline_resnet():
-    Added two more residual stages and increased stem filters.
-    The previous 4-stage network was too shallow for 200 classes.
-    New: 6 stages with squeeze-and-excitation (SE) style channel
-    attention added to the last two stages.  Expected improvement: +8 pp.
-
-4.  build_vit():
-    Cast inputs to float32 at the start of the model graph.
-    Under mixed precision, input arrives as float16.  LayerNorm in the
-    Transformer blocks (like ConvNeXt) does not accumulate in float32,
-    causing attention weights to saturate.
-"""
+import json
+from zipfile import BadZipFile, ZipFile
 
 import keras
 import tensorflow as tf
@@ -43,7 +14,7 @@ from keras import layers
 
 
 def residual_block(x, filters, kernel_size=3, stride=1):
-    """Standard pre-activation Residual Block with skip connection."""
+    """Residual block with a projection shortcut when the shape changes."""
     shortcut = x
 
     x = layers.Conv2D(
@@ -100,11 +71,12 @@ def se_block(x, reduction=4):
     return layers.Multiply()([x, se])
 
 
+@keras.utils.register_keras_serializable(package="TinyImageNet")
 class Patches(layers.Layer):
     """Split an image into non-overlapping patches."""
 
-    def __init__(self, patch_size):
-        super().__init__()
+    def __init__(self, patch_size, **kwargs):
+        super().__init__(**kwargs)
         self.patch_size = patch_size
 
     def call(self, images):
@@ -126,17 +98,19 @@ class Patches(layers.Layer):
         return config
 
 
+@keras.utils.register_keras_serializable(package="TinyImageNet")
 class PatchEncoder(layers.Layer):
     """Project patches to embedding dim and add positional encoding."""
 
-    def __init__(self, num_patches, projection_dim):
-        super().__init__()
+    def __init__(self, num_patches, projection_dim, **kwargs):
+        super().__init__(**kwargs)
         self.num_patches    = num_patches
         self.projection_dim = projection_dim
-        self.projection     = layers.Dense(units=projection_dim)
+        self.projection     = layers.Dense(units=projection_dim, dtype=self.dtype_policy)
         self.position_embedding = layers.Embedding(
             input_dim=num_patches + 1,
             output_dim=projection_dim,
+            dtype=self.dtype_policy,
         )
         self.cls_token = self.add_weight(
             name="cls_token",
@@ -173,29 +147,10 @@ def build_baseline_resnet(
     input_shape=(64, 64, 3),
     num_classes=200,
     base_filters=64,
+    dropout_rate=0.3,
 ):
-    """
-    Build an improved ResNet with SE attention on the last two stages.
-
-    Architecture changes vs v2:
-    ───────────────────────────
-    v2: 4 stages, no attention, single block per stage
-    v3: 6 stages, SE attention on stages 4–5, 2 blocks on stages 2–5
-
-    Stage layout:
-        Stage 0 (stem): Conv 3×3, BN, ReLU  →  64×64
-        Stage 1:        ResBlock × 1         →  64×64  (F filters)
-        Stage 2:        ResBlock × 2, stride  →  32×32  (2F)
-        Stage 3:        ResBlock × 2, stride  →  16×16  (4F)
-        Stage 4:        ResBlock × 2, stride + SE  →  8×8  (8F)
-        Stage 5:        ResBlock × 1, stride + SE  →  4×4  (16F)
-
-    The SE blocks on the last two stages teach the model to focus on
-    the most discriminative channels for the 200-class problem.
-
-    Expected accuracy: 55–65% from scratch on desktop (was 30%).
-    """
-    inputs = inputs_orig = keras.Input(shape=input_shape)
+    """Build a scratch ResNet with SE attention on its last two stages."""
+    inputs = keras.Input(shape=input_shape)
 
     # Stem — larger kernel than usual for 64×64 inputs
     x = layers.Conv2D(base_filters, 3, padding="same", use_bias=False)(inputs)
@@ -223,8 +178,8 @@ def build_baseline_resnet(
     x = se_block(x, reduction=4)                               # ← NEW
 
     x = layers.GlobalAveragePooling2D()(x)
-    x = layers.Dropout(0.3)(x)                                 # ← NEW
-    outputs = layers.Dense(num_classes, activation="softmax")(x)
+    x = layers.Dropout(dropout_rate)(x)
+    outputs = layers.Dense(num_classes, activation="softmax", dtype="float32")(x)
 
     return keras.Model(inputs, outputs, name="ResNet_SE")
 
@@ -235,25 +190,9 @@ def build_efficientnet(
     pretrained=False,
     dropout_rate=0.3,
 ):
-    """
-    Build EfficientNetV2B0 with float32 input cast.
-
-    FIX: Cast input to float32 before preprocess_input.
-    Under mixed_float16, the input tensor arrives as float16.
-    EfficientNet's preprocess_input does channel-wise mean subtraction
-    and scaling.  In float16 this can cause underflow/saturation in the
-    very first layer, degrading all downstream features.
-    Forcing float32 at the entry point ensures the preprocessing
-    is always numerically stable regardless of the global dtype policy.
-    """
+    """Build EfficientNetV2B0 with its built-in raw-pixel preprocessing."""
     inputs = keras.Input(shape=input_shape)
-
-    # ── FIX: always process in float32 ──────────────────────────────────────
-    x = layers.Lambda(
-        lambda t: tf.cast(t, tf.float32),
-        name="input_float32_cast",
-    )(inputs)
-    x = keras.applications.efficientnet_v2.preprocess_input(x)
+    x = layers.Activation("linear", dtype="float32", name="input_float32_cast")(inputs)
 
     weights_config = "imagenet" if pretrained else None
     backbone = keras.applications.EfficientNetV2B0(
@@ -268,7 +207,7 @@ def build_efficientnet(
     x = layers.GlobalAveragePooling2D()(x)
     x = layers.BatchNormalization()(x)
     x = layers.Dropout(dropout_rate)(x)
-    outputs = layers.Dense(num_classes, activation="softmax")(x)
+    outputs = layers.Dense(num_classes, activation="softmax", dtype="float32")(x)
 
     return keras.Model(inputs, outputs, name="Tiny_EfficientNetV2")
 
@@ -279,34 +218,9 @@ def build_convnext(
     pretrained=False,
     dropout_rate=0.3,
 ):
-    """
-    Build ConvNeXtTiny with float32 input cast.
-
-    FIX: Cast input to float32 before Rescaling.
-    ConvNeXtTiny uses Layer Normalization throughout (not Batch Norm).
-    Unlike BN which accumulates statistics in float32, LN computes the
-    mean and variance of the CURRENT tensor and normalises it in-place.
-    If that tensor is float16, the entire normalisation is in float16.
-    For a frozen backbone (Phase 1) this causes the LN statistics to
-    oscillate wildly because the float16 range is too narrow for the
-    typical ImageNet feature magnitude — the backbone outputs garbage,
-    and the classification head converges to ~19% (near-random for 200
-    classes where random = 0.5%).
-    Casting to float32 at the input resolves this completely.
-
-    Note: We also disable mixed_float16 globally for ConvNeXt in
-    fine_tune.py, which is the belt-and-braces fix.
-    """
+    """Build ConvNeXtTiny with its built-in raw-pixel preprocessing."""
     inputs = keras.Input(shape=input_shape)
-
-    # ── FIX: always process in float32 ──────────────────────────────────────
-    x = layers.Lambda(
-        lambda t: tf.cast(t, tf.float32),
-        name="input_float32_cast",
-    )(inputs)
-
-    # Rescale [0, 255] → [-1, 1]
-    x = layers.Rescaling(scale=1.0 / 127.5, offset=-1.0)(x)
+    x = layers.Activation("linear", dtype="float32", name="input_float32_cast")(inputs)
 
     weights_config = "imagenet" if pretrained else None
     backbone = keras.applications.ConvNeXtTiny(
@@ -320,7 +234,7 @@ def build_convnext(
     x = layers.GlobalAveragePooling2D()(x)
     if dropout_rate > 0.0:
         x = layers.Dropout(dropout_rate)(x)
-    outputs = layers.Dense(num_classes, activation="softmax")(x)
+    outputs = layers.Dense(num_classes, activation="softmax", dtype="float32")(x)
 
     return keras.Model(inputs, outputs, name="Tiny_ConvNeXt")
 
@@ -333,27 +247,16 @@ def build_vit(
     num_heads=8,
     transformer_layers=6,
     dropout_rate=0.3,
+    layer_scale_init=None,
 ):
-    """
-    Build an improved Vision Transformer with float32 input cast.
+    """Build the pre-norm ViT with a class token and stochastic depth."""
+    from keras.src.applications.convnext import LayerScale
 
-    FIX: Cast input to float32 before patch extraction.
-    Transformer LayerNorm has the same float16 saturation issue as
-    ConvNeXt.  Forcing float32 at the input prevents attention weight
-    saturation in early layers.
-
-    Architecture: pre-norm, stochastic depth, correct key_dim.
-    """
-    num_patches = (input_shape[0] // patch_size) ** 2
-    key_dim     = max(1, projection_dim // num_heads)
+    num_patches = (input_shape[0] // patch_size) * (input_shape[1] // patch_size)
+    key_dim = max(1, projection_dim // num_heads)
 
     inputs = keras.Input(shape=input_shape)
-
-    # ── FIX: force float32 for Transformer arithmetic ───────────────────────
-    x = layers.Lambda(
-        lambda t: tf.cast(t, tf.float32),
-        name="input_float32_cast",
-    )(inputs)
+    x = layers.Activation("linear", dtype="float32", name="input_float32_cast")(inputs)
 
     patches         = Patches(patch_size)(x)
     encoded_patches = PatchEncoder(num_patches, projection_dim)(patches)
@@ -372,6 +275,8 @@ def build_vit(
             num_heads=num_heads, key_dim=key_dim, dropout=dropout_rate,
         )(x1, x1)
 
+        if layer_scale_init is not None:
+            attention_output = LayerScale(layer_scale_init, projection_dim)(attention_output)
         sd_rate = depth_rates[layer_idx]
         if sd_rate > 0.0:
             attention_output = layers.Dropout(
@@ -383,6 +288,8 @@ def build_vit(
         x3 = layers.Dense(projection_dim * 4, activation="gelu")(x3)
         x3 = layers.Dropout(dropout_rate)(x3)
         x3 = layers.Dense(projection_dim)(x3)
+        if layer_scale_init is not None:
+            x3 = LayerScale(layer_scale_init, projection_dim)(x3)
 
         if sd_rate > 0.0:
             x3 = layers.Dropout(
@@ -394,7 +301,7 @@ def build_vit(
     representation = layers.LayerNormalization(epsilon=1e-6)(encoded_patches)
     cls_output     = representation[:, 0, :]
     cls_output     = layers.Dropout(dropout_rate)(cls_output)
-    outputs        = layers.Dense(num_classes, activation="softmax")(cls_output)
+    outputs        = layers.Dense(num_classes, activation="softmax", dtype="float32")(cls_output)
 
     return keras.Model(inputs=inputs, outputs=outputs, name="Tiny_ViT_v3")
 
@@ -404,7 +311,7 @@ def build_vit(
 # ===========================================================================
 
 
-def set_backbone_trainable(model, trainable, num_layers_to_unfreeze=200):
+def set_backbone_trainable(model, trainable, num_layers_to_unfreeze=200, *, freeze_batch_norm=False):
     """
     Freeze or partially unfreeze the backbone of a pretrained model.
 
@@ -417,15 +324,9 @@ def set_backbone_trainable(model, trainable, num_layers_to_unfreeze=200):
     num_layers_to_unfreeze : int
         Use 9999 to unfreeze the entire backbone.
     """
-    backbone = None
-    for layer in model.layers:
-        if hasattr(layer, "layers"):
-            backbone = layer
-            break
-
+    backbone = get_backbone(model)
     if backbone is None:
-        print("⚠️  No backbone sub-model found.")
-        return
+        raise ValueError(f"{model.name} has no transfer-learning backbone.")
 
     if not trainable:
         backbone.trainable = False
@@ -439,8 +340,8 @@ def set_backbone_trainable(model, trainable, num_layers_to_unfreeze=200):
             layer.trainable = False
 
         n = min(num_layers_to_unfreeze, len(backbone.layers))
-        for layer in backbone.layers[-n:]:
-            layer.trainable = True
+        for layer in backbone.layers[len(backbone.layers) - n:]:
+            layer.trainable = not (freeze_batch_norm and isinstance(layer, layers.BatchNormalization))
 
         n_trainable = sum(1 for la in backbone.layers if la.trainable)
         n_frozen    = len(backbone.layers) - n_trainable
@@ -476,3 +377,83 @@ def get_model(
             f"Unknown model_name='{model_name}'. "
             "Choose from: 'resnet', 'efficientnet', 'convnext', 'vit'."
         )
+
+
+def get_backbone(model):
+    """Find the nested application backbone in current and historical models."""
+    return next(
+        (layer for layer in model.layers if isinstance(layer, keras.Model)
+         and layer.name.startswith(("efficientnet", "convnext"))),
+        None,
+    )
+
+
+def get_model_type(model):
+    backbone = get_backbone(model)
+    if backbone is not None:
+        return "efficientnet" if backbone.name.startswith("efficientnet") else "convnext"
+    if any(isinstance(layer, Patches) for layer in model.layers):
+        return "vit"
+    if "resnet" in model.name.lower():
+        return "resnet"
+    raise ValueError(f"Unrecognized Tiny ImageNet architecture: {model.name}.")
+
+
+def get_input_size(model):
+    _, height, width, channels = model.input_shape
+    if height is None or height != width or channels != 3:
+        raise ValueError(f"Expected one square RGB model input, found {model.input_shape}.")
+    return height
+
+
+def _cast_float32(images):
+    return tf.cast(images, tf.float32)
+
+
+class _LegacyInputCast(layers.Lambda):
+    @classmethod
+    def from_config(cls, config):
+        # The old EfficientNet, ConvNeXt and ViT used a Lambda for this cast.
+        # Reconstruct that operation without deserializing Python bytecode.
+        if (config.get("module") != "src.models"
+                or config.get("name") not in ("lambda", "input_float32_cast")
+                or config.get("function_type") != "lambda"
+                or config.get("arguments")
+                or config.get("output_shape") is not None):
+            raise ValueError("Unrecognized legacy Lambda layer.")
+        return layers.Lambda(_cast_float32, **{
+            key: config[key] for key in ("name", "trainable", "dtype") if key in config
+        })
+
+
+def load_checkpoint(path):
+    """Load current models and the original Keras 2 archives in safe mode."""
+    from keras.src.applications.convnext import LayerScale, StochasticDepth
+    from keras.src.saving.serialization_lib import ObjectSharingScope
+
+    custom_objects = {
+        "Patches": Patches,
+        "PatchEncoder": PatchEncoder,
+        "LayerScale": LayerScale,
+        "StochasticDepth": StochasticDepth,
+    }
+    try:
+        with ZipFile(path) as archive:
+            config = json.loads(archive.read("config.json"))
+    except (BadZipFile, KeyError, json.JSONDecodeError) as error:
+        raise ValueError(f"Invalid Keras checkpoint {path}.") from error
+    casts = [layer for layer in config["config"].get("layers", [])
+             if layer.get("class_name") == "Lambda" and layer["config"].get("module") == "src.models"]
+    if not casts:
+        return keras.models.load_model(path, compile=False, safe_mode=True, custom_objects=custom_objects)
+
+    # Keras 2 archives store built-in Lambda with no registered name, so the
+    # custom-object override needs to be applied to these specific configs.
+    custom_objects["TinyImageNetLegacyCast"] = _LegacyInputCast
+    for layer in casts:
+        layer["registered_name"] = "TinyImageNetLegacyCast"
+    config.pop("compile_config", None)
+    with ObjectSharingScope():
+        model = keras.saving.deserialize_keras_object(config, custom_objects=custom_objects, safe_mode=True)
+    model.load_weights(path)
+    return model

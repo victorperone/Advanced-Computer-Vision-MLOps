@@ -1,234 +1,107 @@
-"""
-Optuna Hyperparameter Search for TinyImageNet Project using Optuna
------------------------------------------------------
+"""Run an Optuna study using the standard training pipeline."""
 
-This script automatically searches for the best hyperparameters
-for the models defined in the project.
+import argparse
 
-Industry-style features:
-- automatic experiment tracking
-- pruning of bad trials
-- reproducible experiments
-
-Key Features
-------------
-- model-agnostic search
-- dynamic architecture search
-- separate studies per model
-- integration with project config system
-
-
-To visualize the results open optuna-dashboard:
-
-S optuna-dashboard sqlite:///optuna.db
-
-"""
-
-import sys
-import os
-
-import optuna
-import tensorflow as tf
 import keras
+import optuna
 
-from src.utils import load_config
 from src.models import get_model
-from src.train import get_datasets
+from src.pipeline import TRANSFER_MODELS, get_datasets
+from src.train import compile_classifier
+from src.utils import add_config_arguments, configure_runtime, load_config, set_global_seed
+
+
+MODEL_TYPES = ("vit", "resnet", *TRANSFER_MODELS)
 
 
 def build_search_space(trial, model_type):
-    """
-    Define the hyperparameter search space dynamically
-    depending on the model architecture.
-    """
-
-    # -----------------------------------------
-    # Shared parameters (all models)
-    # -----------------------------------------
-
-    learning_rate = trial.suggest_float(
-        "learning_rate",
-        1e-5,
-        5e-3,
-        log=True,
-    )
-
-    weight_decay = trial.suggest_float(
-        "weight_decay",
-        1e-6,
-        1e-3,
-        log=True,
-    )
-
-    dropout_rate = trial.suggest_float(
-        "dropout_rate",
-        0.1,
-        0.5,
-    )
-
-    params = {
-        "learning_rate": learning_rate,
-        "weight_decay": weight_decay,
-        "dropout_rate": dropout_rate,
+    parameters = {
+        "learning_rate": trial.suggest_float("learning_rate", 1e-5, 5e-3, log=True),
+        "weight_decay": trial.suggest_float("weight_decay", 1e-6, 1e-3, log=True),
+        "dropout_rate": trial.suggest_float("dropout_rate", 0.1, 0.5),
     }
-
-    # -----------------------------------------
-    # Vision Transformer search space
-    # -----------------------------------------
-
     if model_type == "vit":
-
-        params.update({
-            "patch_size": trial.suggest_categorical(
-                "patch_size", [4, 8]
-            ),
-            "projection_dim": trial.suggest_categorical(
-                "projection_dim", [64, 128, 192]
-            ),
-            "num_heads": trial.suggest_categorical(
-                "num_heads", [4, 8, 12]
-            ),
-            "transformer_layers": trial.suggest_int(
-                "transformer_layers",
-                4,
-                10,
-            ),
-        })
-
-    # -----------------------------------------
-    # ResNet search space
-    # -----------------------------------------
-
+        parameters.update(
+            patch_size=trial.suggest_categorical("patch_size", [4, 8]),
+            projection_dim=trial.suggest_categorical("projection_dim", [64, 128, 192]),
+            num_heads=trial.suggest_categorical("num_heads", [4, 8, 12]),
+            transformer_layers=trial.suggest_int("transformer_layers", 4, 10),
+        )
     elif model_type == "resnet":
-
-        params.update({
-            "base_filters": trial.suggest_categorical(
-                "base_filters", [32, 64, 96]
-            )
-        })
-
-    # -----------------------------------------
-    # EfficientNet search space
-    # -----------------------------------------
-
-    elif model_type == "efficientnet":
-
-        # EfficientNet mainly benefits from dropout tuning
-        pass
-
-    # -----------------------------------------
-    # ConvNeXt search space
-    # -----------------------------------------
-
-    elif model_type == "convnext":
-
-        pass
-
-    return params
+        parameters["base_filters"] = trial.suggest_categorical("base_filters", [32, 64, 96])
+    return parameters
 
 
-def objective(trial, model_type):
-    """
-    Optuna objective function.
+class ValidationPruner(keras.callbacks.Callback):
+    def __init__(self, trial):
+        super().__init__()
+        self.trial = trial
 
-    Each trial trains a model using different
-    hyperparameters and returns validation accuracy.
-    """
-
-    cfg = load_config(profile="desktop")
-
-    # -----------------------------------------
-    # Build search space
-    # -----------------------------------------
-
-    params = build_search_space(trial, model_type)
-
-    learning_rate = params.pop("learning_rate")
-    weight_decay = params.pop("weight_decay")
-
-    # -----------------------------------------
-    # Load dataset
-    # -----------------------------------------
-
-    # get_datasets returns (train_ds, val_ds, class_names, val_file_paths).
-    # The hyperparameter search only needs the two dataset objects.
-    train_ds, val_ds, _class_names, _val_paths = get_datasets(cfg)
-
-    # -----------------------------------------
-    # Build model
-    # -----------------------------------------
-
-    model = get_model(
-        model_name=model_type,
-        input_shape=(cfg["img_size"], cfg["img_size"], 3),
-        num_classes=cfg["num_classes"],
-        pretrained=cfg.get("pretrained", False),
-        **params
-    )
-
-    # -----------------------------------------
-    # Compile model
-    # -----------------------------------------
-
-    model.compile(
-        optimizer=keras.optimizers.AdamW(
-            learning_rate=learning_rate,
-            weight_decay=weight_decay,
-        ),
-        loss=keras.losses.CategoricalCrossentropy(
-            label_smoothing=cfg["label_smoothing"]
-        ),
-        metrics=["accuracy"],
-    )
-
-    # -----------------------------------------
-    # Short training for search
-    # -----------------------------------------
-
-    history = model.fit(
-        train_ds,
-        validation_data=val_ds,
-        epochs=10,
-        verbose=0,
-    )
-
-    val_acc = max(history.history["val_accuracy"])
-
-    return val_acc
+    def on_epoch_end(self, epoch, logs=None):
+        self.trial.report(logs["val_accuracy"], epoch)
+        if self.trial.should_prune():
+            raise optuna.TrialPruned()
 
 
-def run_search(model_type="vit", trials=30):
-    """
-    Run hyperparameter optimization for a specific model.
-    """
+def _trial_config(cfg, model_type):
+    return {**cfg, "model_type": model_type,
+            "pretrained": cfg["pretrained"] and model_type in TRANSFER_MODELS}
 
-    study_name = f"{model_type}_tinyimagenet_search"
 
+def objective(trial, model_type, cfg=None, datasets=None, epochs=10):
+    cfg = _trial_config(cfg or load_config("desktop"), model_type)
+    if datasets is None:
+        configure_runtime(cfg, training=True)
+        train_ds, val_ds, _, _ = get_datasets(cfg)
+    else:
+        train_ds, val_ds = datasets
+    set_global_seed(cfg["seed"])
+    parameters = build_search_space(trial, model_type)
+    lr = parameters.pop("learning_rate")
+    wd = parameters.pop("weight_decay")
+    size = cfg["img_size"]
+
+    try:
+        model = get_model(
+            model_type, (size, size, 3), cfg["num_classes"], cfg["pretrained"],
+            **{**cfg.get(f"{model_type}_kwargs", {}), **parameters},
+        )
+        compile_classifier(model, cfg, learning_rate=lr, weight_decay=wd)
+        history = model.fit(
+            train_ds, validation_data=val_ds, epochs=epochs, verbose=0,
+            callbacks=[ValidationPruner(trial)],
+        )
+        return max(history.history["val_accuracy"])
+    finally:
+        keras.backend.clear_session()
+
+
+def run_search(model_type="vit", trials=30, cfg=None, epochs=10, storage="sqlite:///optuna.db"):
+    cfg = _trial_config(cfg or load_config("desktop"), model_type)
+    configure_runtime(cfg, training=True)
+    train_ds, val_ds, _, _ = get_datasets(cfg)
     study = optuna.create_study(
-        direction="maximize",
-        study_name=study_name,
-        storage="sqlite:///optuna.db",
-        load_if_exists=True,
+        study_name=f"{model_type}_tinyimagenet_search",
+        direction="maximize", storage=storage, load_if_exists=True,
+        sampler=optuna.samplers.TPESampler(seed=cfg["seed"]),
     )
+    study.optimize(lambda trial: objective(trial, model_type, cfg, (train_ds, val_ds), epochs), n_trials=trials)
+    print(f"Best validation accuracy {study.best_value:.4%}")
+    print(f"Best parameters {study.best_params}")
+    return study
 
-    study.optimize(
-        lambda trial: objective(trial, model_type),
-        n_trials=trials,
-    )
 
-    print("\nBest Trial")
-    print("Accuracy:", study.best_value)
-    print("Params:", study.best_params)
+def main():
+    parser = add_config_arguments(argparse.ArgumentParser(description=__doc__))
+    parser.add_argument("--model", choices=MODEL_TYPES, default="vit")
+    parser.add_argument("--trials", type=int, default=30)
+    parser.add_argument("--epochs", type=int, default=10)
+    parser.add_argument("--storage", default="sqlite:///optuna.db")
+    args = parser.parse_args()
+    if args.trials < 1 or args.epochs < 1:
+        parser.error("--trials and --epochs must be positive.")
+    run_search(args.model, args.trials, load_config(args.profile, args.config), args.epochs, args.storage)
 
 
 if __name__ == "__main__":
-
-    # Example search
-    run_search(model_type="vit", trials=30)
-
-"""
-Edit bottom of script:
-run_search(model_type="efficientnet", trials=30)
-run_search(model_type="convnext", trials=30)
-run_search(model_type="resnet", trials=30)
-"""
+    main()

@@ -23,6 +23,8 @@ checkpoints/
 
 # --- Logs and Experiment Outputs ---
 logs/tensorboard/
+logs/optimization/
+logs/*.lock
 runs/
 *.log
 

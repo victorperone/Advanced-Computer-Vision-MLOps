@@ -1,0 +1,227 @@
+# Dedicated profiles for model selection on the stratified development split.
+dataset:
+  img_size: 64
+  num_classes: 200
+  train_dir: data/tiny-imagenet-dev42/train
+  val_dir: data/tiny-imagenet-dev42/dev
+  seed: 42
+  use_gpu: true
+  require_gpu: true
+  verbose: 2
+  cache_dataset: false
+  tf_data_ram_mib: 1024
+  batch_size: 64
+  label_smoothing: 0.1
+
+efficientnet: &efficientnet
+  model_type: efficientnet
+  pretrained: true
+  models_dir: models/optimization/efficientnet
+  logs_dir: logs/optimization/efficientnet
+  fine_tune_img_size: 224
+  head_epochs: 10
+  head_patience: 8
+  max_lr: 0.005
+  adapt_epochs: 18
+  adapt_patience: 10
+  adapt_warmup_epochs: 5
+  adapt_lr: 0.0001
+  unfreeze_layers: 200
+  epochs: 0
+  patience: 12
+  polish_lr: 0.00003
+  plateau_patience: 8
+  weight_decay: 0.0001
+  fine_tune_weight_decay: 0.00001
+  efficientnet_kwargs:
+    dropout_rate: 0.3
+
+efficientnet-clean:
+  <<: *efficientnet
+  models_dir: models/optimization/efficientnet-clean
+  logs_dir: logs/optimization/efficientnet-clean
+  epochs: 12
+  mix_probability: 0.0
+
+efficientnet-mixed:
+  <<: *efficientnet
+  models_dir: models/optimization/efficientnet-mixed
+  logs_dir: logs/optimization/efficientnet-mixed
+  epochs: 12
+  mix_probability: 1.0
+
+efficientnet-bn:
+  <<: *efficientnet
+  models_dir: models/optimization/efficientnet-bn
+  logs_dir: logs/optimization/efficientnet-bn
+  freeze_backbone_bn: true
+
+convnext: &convnext
+  <<: *efficientnet
+  model_type: convnext
+  models_dir: models/optimization/convnext
+  logs_dir: logs/optimization/convnext
+  batch_size: 32
+  mixed_precision: true
+  head_epochs: 8
+  adapt_epochs: 24
+  adapt_warmup_epochs: 2
+  adapt_cosine: true
+  adapt_lr: 0.0003
+  unfreeze_layers: 9999
+  rotation_degrees: 15
+  label_smoothing: 0.05
+  convnext_kwargs:
+    dropout_rate: 0.15
+
+convnext-gentle:
+  <<: *convnext
+  models_dir: models/optimization/convnext-gentle
+  logs_dir: logs/optimization/convnext-gentle
+  adapt_epochs: 8
+  adapt_patience: 4
+  adapt_warmup_epochs: 1
+  adapt_lr: 0.00002
+
+convnext-head-refit: &convnext-head-refit
+  <<: *convnext
+  models_dir: models/optimization/convnext-head-refit
+  logs_dir: logs/optimization/convnext-head-refit
+  probe_lr: 0.001
+
+convnext-full-refit:
+  <<: *convnext-head-refit
+  models_dir: models/optimization/convnext-full-refit
+  logs_dir: logs/optimization/convnext-full-refit
+  train_dir: data/tiny-imagenet-200/train
+  val_dir: data/tiny-imagenet-200/val/images
+
+resnet: &resnet
+  model_type: resnet
+  pretrained: false
+  models_dir: models/optimization/resnet
+  logs_dir: logs/optimization/resnet
+  batch_size: 128
+  epochs: 75
+  patience: 16
+  learning_rate: 0.001
+  max_lr: 0.002
+  warmup_fraction: 0.07
+  weight_decay: 0.01
+  mix_probability: 0.40
+  rotation_degrees: 15
+  label_smoothing: 0.05
+  resnet_kwargs:
+    base_filters: 48
+    dropout_rate: 0.1
+
+vit: &vit
+  model_type: vit
+  pretrained: false
+  models_dir: models/optimization/vit
+  logs_dir: logs/optimization/vit
+  batch_size: 128
+  epochs: 100
+  patience: 20
+  learning_rate: 0.0007
+  max_lr: 0.0007
+  warmup_fraction: 0.08
+  weight_decay: 0.03
+  rotation_degrees: 15
+  mix_probability: 0.45
+  label_smoothing: 0.05
+  vit_kwargs:
+    patch_size: 8
+    projection_dim: 192
+    num_heads: 3
+    transformer_layers: 8
+    dropout_rate: 0.1
+
+vit-deit: &vit-deit
+  model_type: vit
+  pretrained: true
+  vit_weights: models/optimization/pretrained/deit3_small_patch16_224_in1k.safetensors
+  models_dir: models/optimization/vit-deit
+  logs_dir: logs/optimization/vit-deit
+  batch_size: 32
+  train_img_size: 224
+  epochs: 24
+  patience: 10
+  learning_rate: 0.0001
+  max_lr: 0.0001
+  warmup_fraction: 0.12
+  weight_decay: 0.03
+  rotation_degrees: 15
+  mix_probability: 0.25
+  label_smoothing: 0.05
+  vit_kwargs:
+    patch_size: 16
+    projection_dim: 384
+    num_heads: 6
+    transformer_layers: 12
+    dropout_rate: 0.05
+    layer_scale_init: 0.0001
+
+vit-deit-gentle:
+  <<: *vit-deit
+  models_dir: models/optimization/vit-deit-gentle
+  logs_dir: logs/optimization/vit-deit-gentle
+  epochs: 8
+  patience: 4
+  learning_rate: 0.00002
+  max_lr: 0.00002
+  warmup_fraction: 0.125
+
+vit-deit-head-refit: &vit-deit-head-refit
+  <<: *vit-deit
+  models_dir: models/optimization/vit-deit-head-refit
+  logs_dir: logs/optimization/vit-deit-head-refit
+  probe_lr: 0.001
+
+vit-deit-full-refit:
+  <<: *vit-deit-head-refit
+  models_dir: models/optimization/vit-deit-full-refit
+  logs_dir: logs/optimization/vit-deit-full-refit
+  train_dir: data/tiny-imagenet-200/train
+  val_dir: data/tiny-imagenet-200/val/images
+
+efficientnet-gentle:
+  <<: *efficientnet
+  models_dir: models/optimization/efficientnet-gentle
+  logs_dir: logs/optimization/efficientnet-gentle
+  freeze_backbone_bn: true
+  rotation_degrees: 15
+  adapt_cosine: true
+
+resnet-distilled: &resnet-distilled
+  <<: *resnet
+  models_dir: models/optimization/resnet-distilled
+  logs_dir: logs/optimization/resnet-distilled
+  batch_size: 64
+  epochs: 45
+  patience: 12
+  max_lr: 0.0006
+  weight_decay: 0.005
+  label_smoothing: 0.02
+  mix_probability: 0.20
+  distillation_weight: 0.65
+
+resnet-distilled-gentle:
+  <<: *resnet-distilled
+  models_dir: models/optimization/resnet-distilled-gentle
+  logs_dir: logs/optimization/resnet-distilled-gentle
+  epochs: 30
+  patience: 10
+  max_lr: 0.0002
+
+vit-distilled:
+  <<: *vit
+  models_dir: models/optimization/vit-distilled
+  logs_dir: logs/optimization/vit-distilled
+  batch_size: 64
+  epochs: 55
+  patience: 15
+  max_lr: 0.0003
+  label_smoothing: 0.02
+  mix_probability: 0.20
+  distillation_weight: 0.65

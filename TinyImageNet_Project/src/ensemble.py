@@ -1,285 +1,108 @@
-"""
-ensemble.py
-===========
-
-Ensemble inference with soft/hard voting and Test-Time Augmentation.
-
-Fix applied vs previous version
----------------------------------
-The load_model call previously passed:
-    custom_objects={"Patches": None, "PatchEncoder": None}
-
-Passing None as the class value causes Keras to try to call None as a
-constructor when deserialising the saved model config — hence the
-TypeError: 'str' object is not callable.
-
-Fix: import the actual Patches and PatchEncoder classes from models.py
-and pass them to custom_objects.  For non-ViT models these are unused
-but harmless.
-"""
+"""Ensemble saved Tiny ImageNet models with optional test-time augmentation."""
 
 import argparse
-import os
-import sys
+from pathlib import Path
 
+import keras
 import numpy as np
 
-sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-
-from src.utils import load_config, set_global_seed  # noqa: E402
-
-cfg = load_config(profile="desktop")
-
-if not cfg["use_gpu"]:
-    os.environ["CUDA_VISIBLE_DEVICES"] = "-1"
-else:
-    os.environ["CUDA_VISIBLE_DEVICES"] = "0"
-
-import keras                    # noqa: E402
-import tensorflow as tf         # noqa: E402
-
-# ── Import actual custom layer classes for model deserialisation ─────────────
-# Keras saves model architecture as a JSON config.  When loading, it needs
-# to reconstruct any custom layer classes by calling their constructors.
-# Passing None instead of the class means Keras tries to call None() which
-# raises TypeError: 'str' object is not callable.
-from src.models import Patches, PatchEncoder  # noqa: E402
-from src.train import get_datasets             # noqa: E402
-
-set_global_seed(cfg.get("seed", 42))
-
-
-# ===========================================================================
-# TEST-TIME AUGMENTATION
-# ===========================================================================
-
-
-def tta_augment(images):
-    """
-    Generate 6 augmented views of a batch for TTA.
-
-    Views: original, horizontal flip, centre crop (90%),
-           top-left crop (85%), top-right crop (85%),
-           bottom-centre crop (85%).
-    """
-    h = tf.shape(images)[1]
-    w = tf.shape(images)[2]
-
-    view0 = images
-    view1 = tf.image.flip_left_right(images)
-
-    def crop_and_resize(imgs, y0_frac, x0_frac, size_frac):
-        crop_h = tf.cast(tf.cast(h, tf.float32) * size_frac, tf.int32)
-        crop_w = tf.cast(tf.cast(w, tf.float32) * size_frac, tf.int32)
-        y0 = tf.cast(tf.cast(h - crop_h, tf.float32) * y0_frac, tf.int32)
-        x0 = tf.cast(tf.cast(w - crop_w, tf.float32) * x0_frac, tf.int32)
-        cropped = imgs[:, y0:y0 + crop_h, x0:x0 + crop_w, :]
-        return tf.image.resize(cropped, [h, w])
-
-    view2 = crop_and_resize(images, 0.5, 0.5, 0.9)
-    view3 = crop_and_resize(images, 0.0, 0.0, 0.85)
-    view4 = crop_and_resize(images, 0.0, 1.0, 0.85)
-    view5 = crop_and_resize(images, 1.0, 0.5, 0.85)
-
-    return [view0, view1, view2, view3, view4, view5]
-
-
-# ===========================================================================
-# PREDICTION FUNCTIONS
-# ===========================================================================
+from src.inference import predict_validation, validation_accuracy
+from src.inference import tta_augment as tta_augment
+from src.models import get_model_type, load_checkpoint
+from src.pipeline import load_validation
+from src.utils import add_config_arguments, configure_runtime, load_config
 
 
 def predict_with_tta(model, dataset):
-    """Run inference with Test-Time Augmentation (6 views per image)."""
-    all_probs = []
-    for images, _labels in dataset:
-        views       = tta_augment(images)
-        batch_probs = np.zeros(
-            (images.shape[0], cfg["num_classes"]), dtype=np.float32
-        )
-        for view in views:
-            preds = model.predict(view, verbose=0)
-            batch_probs += preds.astype(np.float32)
-        batch_probs /= len(views)
-        all_probs.append(batch_probs)
-    return np.concatenate(all_probs, axis=0)
+    return predict_validation(model, dataset, use_tta=True, preprocess=False)[0]
 
 
 def predict_without_tta(model, dataset):
-    """Standard single-pass inference."""
-    all_probs = []
-    for images, _labels in dataset:
-        preds = model.predict(images, verbose=0)
-        all_probs.append(preds.astype(np.float32))
-    return np.concatenate(all_probs, axis=0)
-
-
-def get_true_labels(dataset, num_classes):
-    """Extract integer ground-truth labels from a one-hot dataset."""
-    all_labels = []
-    for _images, labels in dataset:
-        all_labels.append(np.argmax(labels.numpy(), axis=1))
-    return np.concatenate(all_labels, axis=0)
-
-
-# ===========================================================================
-# ENSEMBLE STRATEGIES
-# ===========================================================================
+    return predict_validation(model, dataset, preprocess=False)[0]
 
 
 def soft_vote(prob_matrices):
-    """Average probability vectors then argmax."""
-    stacked   = np.stack(prob_matrices, axis=0)
-    avg_probs = stacked.mean(axis=0)
-    return np.argmax(avg_probs, axis=1)
+    return np.argmax(np.mean(prob_matrices, axis=0), axis=1)
 
 
 def hard_vote(prob_matrices):
-    """Majority vote with soft tiebreaker."""
-    votes    = np.stack(
-        [np.argmax(p, axis=1) for p in prob_matrices], axis=0
-    )
-    n_images = votes.shape[1]
-    final    = np.zeros(n_images, dtype=np.int32)
-
-    for i in range(n_images):
-        image_votes = votes[:, i]
-        counts      = np.bincount(image_votes, minlength=cfg["num_classes"])
-        max_count   = counts.max()
-        tied        = np.where(counts == max_count)[0]
-
-        if len(tied) == 1:
-            final[i] = tied[0]
-        else:
-            avg_probs = np.mean(
-                np.stack(prob_matrices, axis=0)[:, i, :], axis=0
-            )
-            final[i] = tied[np.argmax(avg_probs[tied])]
-
-    return final
+    probabilities = np.asarray(prob_matrices)
+    _, images, classes = probabilities.shape
+    votes = probabilities.argmax(axis=2)
+    counts = np.zeros((images, classes), dtype=np.int32)
+    np.add.at(counts, (np.arange(images)[None, :], votes), 1)
+    eligible = counts == counts.max(axis=1, keepdims=True)
+    tie_break = np.where(eligible, probabilities.mean(axis=0), -np.inf)
+    return np.argmax(tie_break, axis=1)
 
 
-# ===========================================================================
-# MAIN ENTRY POINT
-# ===========================================================================
+def _model_paths(directory):
+    seen = set()
+    for path in sorted(Path(directory).glob("*.keras")):
+        info = path.stat()
+        identity = (info.st_dev, info.st_ino)
+        if identity not in seen:
+            yield path
+            seen.add(identity)
 
 
-def run_ensemble(method="soft", use_tta=False):
-    """
-    Load all saved models, run ensemble inference, report accuracy.
+def run_ensemble(method="soft", use_tta=False, cfg=None, model_paths=None):
+    cfg = cfg or load_config("desktop")
+    configure_runtime(cfg)
+    paths = [Path(path) for path in model_paths] if model_paths else list(_model_paths(cfg["models_dir"]))
+    if not paths:
+        raise ValueError(f"No .keras checkpoints found in {cfg['models_dir']}.")
 
-    Parameters
-    ----------
-    method : str
-        "soft" (average probabilities) or "hard" (majority vote).
-    use_tta : bool
-        If True, apply Test-Time Augmentation.
-    """
-    models_dir  = cfg["models_dir"]
-    model_files = sorted([
-        f for f in os.listdir(models_dir) if f.endswith(".keras")
-    ])
-
-    if not model_files:
-        print(
-            "❌ No .keras model files found in models/.\n"
-            "   Train at least one model first."
-        )
-        return
-
-    print(f"\n🔍 Found {len(model_files)} model(s) to ensemble:")
-    for name in model_files:
-        print(f"   • {name}")
-
-    if len(model_files) == 1:
-        print(
-            f"\n⚠️  Only one model found — single-model inference "
-            f"{'with TTA' if use_tta else 'without TTA'}."
-        )
-
-    print("\n🚀 Loading validation dataset...")
-    _train_ds, val_ds, _class_names, _val_paths = get_datasets(cfg)
-
-    print("📋 Extracting ground-truth labels...")
-    y_true = get_true_labels(val_ds, cfg["num_classes"])
-
-    prob_matrices = []
-    predict_fn    = predict_with_tta if use_tta else predict_without_tta
-
-    for model_file in model_files:
-        model_path = os.path.join(models_dir, model_file)
-        print(f"\n📦 Loading {model_file}...")
-
+    raw, _, _ = load_validation(cfg, cache=cfg.get("cache_dataset", False))
+    results = {}
+    for path in paths:
         try:
-            # ── FIX: pass actual class objects, not None ─────────────────────
-            # Keras needs these to reconstruct custom layers from the saved
-            # model config.  Passing None causes:
-            #   TypeError: 'str' object is not callable
-            # because Keras tries to call None() as a constructor.
-            model = keras.models.load_model(
-                model_path,
-                custom_objects={
-                    "Patches":      Patches,
-                    "PatchEncoder": PatchEncoder,
-                },
-                safe_mode=False,
-            )
-        except Exception as e:
-            print(f"   ❌ Could not load {model_file}: {e}")
-            print("   Skipping this model.")
+            model = load_checkpoint(path)
+            model_type = get_model_type(model)
+            probs, targets = predict_validation(model, raw, use_tta=bool(model_paths and use_tta))
+            accuracy = validation_accuracy(probs, targets)
+        except (OSError, TypeError, ValueError) as error:
+            if model_paths:
+                raise
+            print(f"Skipping {path.name}: {error}")
             continue
+        finally:
+            keras.backend.clear_session()
 
-        tta_label = "with TTA" if use_tta else "without TTA"
-        print(f"   Running inference {tta_label}...")
-        probs = predict_fn(model, val_ds)
-        prob_matrices.append(probs)
-        print(f"   Done — shape: {probs.shape}")
-
+        key = path.resolve() if model_paths else model_type
+        if key not in results or accuracy > results[key][0]:
+            results[key] = (accuracy, path, probs, targets)
+        print(f"{path.name}: validation accuracy {accuracy:.2%}")
         del model
-        keras.backend.clear_session()
 
-    if not prob_matrices:
-        print("\n❌ No models loaded successfully — cannot ensemble.")
-        return
+    if not results:
+        raise RuntimeError("No compatible checkpoints could be evaluated.")
 
-    print(f"\n🗳️  Combining predictions via {method} voting...")
-    y_pred = soft_vote(prob_matrices) if method == "soft" else hard_vote(
-        prob_matrices
-    )
+    selected = []
+    for accuracy, path, probs, targets in results.values():
+        if use_tta and not model_paths:
+            model = load_checkpoint(path)
+            probs, targets = predict_validation(model, raw, use_tta=True)
+            accuracy = validation_accuracy(probs, targets)
+            del model
+            keras.backend.clear_session()
+        print(f"Using {path.name}: {accuracy:.2%}")
+        selected.append(probs)
 
-    accuracy = np.mean(y_pred == y_true)
-
-    print("\n" + "=" * 50)
-    print(f"  Ensemble method : {method} vote")
-    print(f"  TTA             : {'yes' if use_tta else 'no'}")
-    print(f"  Models combined : {len(prob_matrices)}")
-    print(f"  Val accuracy    : {accuracy:.4f}  ({accuracy * 100:.2f}%)")
-    print("=" * 50)
-
-    print("\nPer-model baselines:")
-    for name, probs in zip(model_files, prob_matrices):
-        single_acc = np.mean(np.argmax(probs, axis=1) == y_true)
-        print(f"   {name:45s}  {single_acc:.4f}  ({single_acc * 100:.2f}%)")
-
+    predicted = hard_vote(selected) if method == "hard" else soft_vote(selected)
+    accuracy = float(np.mean(predicted == targets))
+    print(f"{method.title()} voting with {len(selected)} model(s): {accuracy:.2%} validation accuracy")
     return accuracy
 
 
-if __name__ == "__main__":
-    parser = argparse.ArgumentParser(
-        description="Ensemble inference over saved models."
-    )
-    parser.add_argument(
-        "--method",
-        type=str,
-        default="soft",
-        choices=["soft", "hard"],
-        help="Voting strategy.",
-    )
-    parser.add_argument(
-        "--tta",
-        action="store_true",
-        default=False,
-        help="Enable Test-Time Augmentation.",
-    )
+def main():
+    parser = add_config_arguments(argparse.ArgumentParser(description=__doc__))
+    parser.add_argument("--method", choices=("soft", "hard"), default="soft")
+    parser.add_argument("--tta", action="store_true", help="Average six geometric views per model.")
+    parser.add_argument("--model", type=Path, action="append", help="Checkpoint to include. Repeat to select several.")
     args = parser.parse_args()
-    run_ensemble(method=args.method, use_tta=args.tta)
+    run_ensemble(args.method, args.tta, load_config(args.profile, args.config), args.model)
+
+
+if __name__ == "__main__":
+    main()
