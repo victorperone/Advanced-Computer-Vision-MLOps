@@ -155,7 +155,7 @@ TensorFlow, and dataset shuffling. GPU results can still vary between runs.
 
 ## Current accuracy results
 
-The study is in progress as of 30 November 2026. These scores use one view per
+The queued study runs finished on 1 December 2026. These scores use one view per
 image on the same 10,000 labeled images in the official Tiny ImageNet
 validation split. The earlier scores come from re-evaluating the archived
 checkpoints with the same evaluation pipeline. Architecture settings and
@@ -163,20 +163,27 @@ training recipes vary across those archived runs.
 
 | Model or variant | Earlier top-1 | Best verified top-1 | Top-5 | Published checkpoint |
 | --- | ---: | ---: | ---: | --- |
-| EfficientNetV2B0, classifier refit | 82.22% | **82.51%** | 95.21% | `models/efficientnet_finetuned_best.keras` |
-| ConvNeXtTiny, adaptation and full-data classifier refit | 43.61% | **86.42%** | 96.66% | `models/convnext_finetuned_best.keras` |
+| EfficientNetV2B0, gentle adaptation and classifier refit | 82.22% | **83.38%** | 95.22% | `models/efficientnet_finetuned_best.keras` |
+| ConvNeXtTiny, lower-rate full-backbone adaptation | 43.61% | **88.64%** | 97.34% | `models/convnext_finetuned_best.keras` |
 | SE-ResNet, scratch | 31.75% | **56.95%** | 78.41% | `models/resnet_scratch_best.keras` |
-| SE-ResNet, distilled | 31.75% scratch | **61.12%** | 82.64% | `models/resnet_scratch_distilled_best.keras` |
-| ViT, DeiT III Small transfer and classifier refit | — | **87.43%** | 96.51% | `models/vit_pretrained_best.keras` |
-| ViT, native 64×64 scratch, epoch 16 snapshot | 11.34% | **27.63%** | 53.99% | `models/vit_scratch_best.keras` |
+| SE-ResNet, distilled | 31.75% scratch | **62.48%** | 83.91% | `models/resnet_scratch_distilled_best.keras` |
+| ViT, DeiT III Small lower-rate full-backbone adaptation | — | **88.98%** | 97.23% | `models/vit_pretrained_best.keras` |
+| ViT, native 64×64 scratch | 11.34% | **37.50%** | 62.04% | `models/vit_scratch_best.keras` |
+| ViT, native 64×64 DeiT-Tiny transfer and full-data classifier refit | 37.50% scratch | **56.60%** | 80.84% | `models/vit_native_pretrained_best.keras` |
 
 - **EfficientNetV2B0.** The fresh transfer baseline scored 81.36% on development
   and 81.59% on official validation. Refitting its classifier yielded
   82.07% and 82.04%, respectively. A separate 11-epoch classifier refit on all
   100,000 training images used the archived EfficientNet backbone and reached
   82.51% official top-1. The 0.29-point gain amounts to 29 more correct
-  predictions. The paired bootstrap 95% interval was −0.11 to +0.69 points,
-  so the gain needs replication across seeds.
+  predictions. The paired bootstrap 95% interval was −0.11 to +0.69 points.
+  The gentler backbone adaptation subsequently reached 83.31% official top-1,
+  0.80 points above the full-data refit. The paired 95% interval for that
+  comparison was +0.26 to +1.35 points. Its classifier refit reached 82.65%
+  on development and 83.38% official top-1, a further seven correct predictions.
+  Averaging the weights of the two compatible classifier-refit checkpoints
+  reached 83.11% on development and 83.33% official top-1 with 95.46% top-5.
+  The single 83.38% checkpoint remains the top-1 incumbent.
 - **ConvNeXtTiny.** The frozen ImageNet-1K probe reached 81.43% development
   and 80.91% official top-1. Full-backbone adaptation peaked at 84.70% on
   both splits after one epoch. As adaptation continued, development accuracy
@@ -185,12 +192,23 @@ training recipes vary across those archived runs.
   1.59-point official gain over full adaptation alone. The nine-epoch refit on
   all 100,000 training images reached 86.42%, 13 more correct predictions than
   the development refit. Its paired 95% interval was −0.13 to +0.39 points.
+  Continuing full-backbone adaptation from the 84.70% checkpoint at a peak
+  learning rate of `2e-5` with cosine decay reached 89.12% on development at
+  epoch 6 of 8. It scored 88.64% official top-1 and 97.34% top-5, 222 more
+  correct predictions than the full-data refit. The paired 95% interval was
+  +1.73 to +2.71 points. Averaging its weights with the earlier classifier
+  refit reduced development accuracy to 88.68%, so the single checkpoint was
+  published.
 - **SE-ResNet.** The width-48 scratch model trained for 75 epochs and peaked
   at 57.24% development top-1. Official top-1 rose to 58.38% at distillation
-  epoch 10 and 59.61% at epoch 14. Epoch 28 reached 60.84% on development
-  and 61.12% on official validation, 4.17 points above the completed scratch
-  run. The active run reached 61.70% on development at epoch 34. The teacher
-  is the frozen ConvNeXt checkpoint.
+  epoch 10, 59.61% at epoch 14, and 61.12% at epoch 28. The 45-epoch run
+  finished at 62.22% development and 62.48% official top-1, 5.53 points above
+  the completed scratch run. Its teacher was the frozen ConvNeXt checkpoint.
+  Repeating distillation from the scratch weights with the lower-rate DeiT III
+  teacher and a `2e-4` peak learning rate reached 61.30% on development
+  after 30 epochs, 0.92 points below the first distillation. Averaging the two
+  distilled students reached 62.37% on development and 62.11% official top-1,
+  so the 62.48% checkpoint remains published.
 - **ViT.** DeiT III Small uses ImageNet-1K pretraining, 12 blocks of width
   384, 16×16 patches, and 224×224 inputs. Its frozen probe reached 80.41%
   development and 79.81% official top-1. Full adaptation reached 86.50%
@@ -198,11 +216,71 @@ training recipes vary across those archived runs.
   81.11% by the end of warmup, and early stopping retained the epoch-1 model
   after 11 epochs. A classifier-only refit raised development to 87.72% and
   official top-1 to 87.43%. The two-epoch refit on all original training images
-  scored 87.37% top-1 and 96.60% top-5, so the development refit remains the
-  top-1 incumbent. The native model uses 64×64 inputs, 8×8 patches, and 8
+  scored 87.37% top-1 and 96.60% top-5, so the development refit was kept at
+  that stage. Continuing full-backbone adaptation from the 86.50% checkpoint
+  at a peak learning rate of `2e-5` reached 89.21% on development at epoch 7
+  of 8. It scored 88.98% official top-1 and 97.23% top-5, 155 more correct
+  predictions than the classifier refit. The paired 95% interval was +1.05 to
+  +2.04 points. It is the strongest verified checkpoint in the study. Against
+  the lower-rate ConvNeXt model the 0.34-point lead had a paired interval of
+  −0.24 to +0.92 points, so the two are statistically tied. The models
+  disagree on 888 images where exactly one is correct.
+  The native model uses 64×64 inputs, 8×8 patches, and 8
   blocks of width 192. Its epoch-16 scratch snapshot reached 28.45% on
-  development and 27.63% on official validation. Scratch training continues,
-  with distillation scheduled after it.
+  development and 27.63% on official validation. The completed scratch run
+  reached 38.34% on development and 37.50% on official validation. Distilling
+  it for 55 epochs from the 86.50% DeiT III checkpoint reached 42.39% on
+  development and 67.93% top-5, 4.05 points above scratch. The native DeiT-Tiny transfer probe reached 36.58% on development and
+  36.70% on official validation. After five adaptation epochs it reached
+  42.59% on development and 42.14% on official validation. The epoch-12
+  checkpoint reached 47.78% on development and 47.08% on official validation.
+  The 30-epoch transfer run finished at 50.78% development and 50.23% official
+  top-1. The classifier-only refit reached 56.83% on development and 56.52%
+  on official validation. The fixed-budget full-data refit reached 56.60%,
+  eight more correct predictions and 19.10 points above native scratch.
+  Distilling the 56.83% classifier refit from the lower-rate DeiT III teacher
+  dropped development accuracy to 52.31% after one epoch. The run peaked at
+  54.32% after 30 epochs, so the full-data refit remains published. All
+  native variants keep the same 64×64 architecture.
+
+### Final campaign stage
+
+These runs started from earlier development-selected checkpoints and used the
+90,000-image training split. Development accuracy chose each checkpoint.
+Official validation scored the development winner of each family.
+
+| Profile | Starting checkpoint | Teacher | Development top-1 | Official top-1 |
+| --- | --- | --- | ---: | ---: |
+| `convnext-gentle` | ConvNeXt adaptation, 84.70% | — | 89.12% | **88.64%** |
+| `vit-deit-gentle` | DeiT III adaptation, 86.50% | — | 89.21% | **88.98%** |
+| `vit-distilled` | Native ViT scratch, 38.34% | DeiT III, 86.50% | 42.39% | not scored |
+| `resnet-distilled-gentle` | SE-ResNet scratch, 57.24% | `vit-deit-gentle` | 61.30% | not scored |
+| `vit-native-deit-distilled` | Native DeiT-Tiny classifier refit, 56.83% | `vit-deit-gentle` | 54.32% | not scored |
+
+Lowering the adaptation learning rate to `2e-5` helped both pretrained
+backbones by more than either classifier-only or full-data refit had. Both
+distillation follow-ups scored below the checkpoints they were meant to
+replace. Distillation helped only the weakest student, the native scratch ViT.
+
+### EfficientNet fine-tuning comparisons
+
+All four follow-up trials below used the 90,000-image training split and
+the same development split. The clean and mixed polish runs shared their
+Phase 2a checkpoint. The Batch Normalization comparisons started from
+the same Phase 1 checkpoint.
+
+| Profile | Best development top-1 |
+| --- | ---: |
+| `efficientnet-clean` | 82.05% |
+| `efficientnet-mixed` | 81.15% |
+| `efficientnet-bn` | 80.46% |
+| `efficientnet-gentle` | **82.41%** |
+
+Clean labels led the matched polish trial by 0.90 points. The strongest new
+development recipe used frozen Batch Normalization, 15-degree rotations, and
+cosine decay together. It reached 83.31% official top-1 and 95.33% top-5.
+An additional controlled run would be needed to attribute that result to one
+of those settings. [Keras transfer learning guide](https://keras.io/guides/transfer_learning/)
 
 ### Published comparisons
 
@@ -217,30 +295,22 @@ figures provide context for the local results.
 
 ### Remaining experiments
 
-1. Finish the first SE-ResNet distillation and score its development-selected
-   checkpoint. The completed initial DeiT III run retained the verified
-   checkpoint above.
-2. Compare scratch and distilled native 64×64 ViT. Choose the frozen teacher
-   from the transfer runs using development accuracy.
-3. Compare clean and mixed-label EfficientNet polish from the same checkpoint.
-   Also test frozen Batch Normalization and gentler augmentation with cosine
-   decay. [Keras transfer learning guide](https://keras.io/guides/transfer_learning/)
-4. Continue ConvNeXt and DeiT III at `2e-5` from their best adaptation
-   checkpoints. The classifier-only branches use the same starting checkpoints.
-   The development refits reached 86.29% (ConvNeXt) and 87.43% (DeiT III) on
-   official validation. The fixed-budget full-data refits reached 86.42%
-   (ConvNeXt) and 87.37% (DeiT III). Both comparisons are complete.
-5. Repeat SE-ResNet distillation from scratch weights with a `2e-4` peak learning
-   rate and the strongest available development teacher. This branch tests the
-   combined teacher and schedule change.
-6. Compare compatible weight averages on development, then score the selected
-   checkpoints on official validation. The published incumbent is retained when
-   a candidate scores lower. [Model soups](https://proceedings.mlr.press/v162/wortsman22a.html)
+All queued comparisons are complete. Weight averages were compared on
+development and the selected checkpoints were scored on official validation.
+A published checkpoint is kept when a candidate scores lower.
+[Model soups](https://proceedings.mlr.press/v162/wortsman22a.html)
 
-After these comparisons, repeat the leading recipes on additional seeds to
-measure training variability. This matters most for EfficientNet's small gain.
-A full-data refit can use an epoch count chosen before official evaluation, as
-in the current EfficientNet result.
+1. Refit the classifiers of `convnext-gentle` and `vit-deit-gentle` on
+   development. Earlier classifier refits added 1.59 to 1.90 development points
+   to the same backbones. The current campaign refit step only reads the
+   earlier `convnext` and `vit-deit` checkpoints, so it must point to the new
+   ones.
+2. Refit both lower-rate models on all 100,000 training images, using epoch
+   counts fixed on development before official evaluation.
+3. Evaluate a soft-voting ensemble of the lower-rate ConvNeXt and DeiT III
+   models with `python -m src.ensemble`. Their errors overlap only partly.
+4. Repeat the leading recipes on additional seeds to measure training
+   variability, including the latest EfficientNet adaptation.
 
 ## Reproducing the accuracy study
 
@@ -307,6 +377,15 @@ python -m src.fine_tune --config optimization.yaml --profile efficientnet-gentle
   --phase p2a --initialize "$PHASE1_CHECKPOINT"
 ```
 
+The classifier-only follow-up starts from the gentle adaptation checkpoint
+and selects the head on the shared development split.
+
+```bash
+python -m src.linear_probe --config optimization.yaml --profile efficientnet-gentle-head-refit \
+  --initialize models/optimization/efficientnet-gentle/efficientnet_finetuned_best.keras \
+  --output models/optimization/efficientnet-gentle-head-refit/efficientnet_finetuned_best.keras
+```
+
 With the standard desktop profile configured for the original 100,000-image
 training directory and EfficientNetV2B0, the fixed-budget refit starts from
 the archived transfer checkpoint and fits its classifier for 11 epochs. The
@@ -347,6 +426,44 @@ development checkpoint.
 python -m src.train --config optimization.yaml --profile vit-deit-gentle \
   --initialize models/optimization/vit-deit/vit_pretrained_best.keras
 ```
+
+### Native 64×64 ViT transfer
+
+`vit-native-deit` keeps the scratch ViT's input size, patch size, width,
+attention heads, and eight blocks. It initializes from the first eight blocks
+of a twelve-block ImageNet-1K DeiT-Tiny checkpoint. The importer adapts 16×16
+patch weights to 8×8 with pseudoinverse resizing and interpolates the 14×14
+patch-position grid to 8×8 while retaining the class-token position. The
+probe fits a new 200-class head, then the same graph fine-tunes at a peak
+learning rate of `8e-5`. [DeiT-Tiny weights](https://huggingface.co/timm/deit_tiny_patch16_224.fb_in1k), [FlexiViT patch resizing](https://arxiv.org/abs/2212.08013)
+
+```bash
+curl -fL https://huggingface.co/timm/deit_tiny_patch16_224.fb_in1k/resolve/main/model.safetensors \
+  -o models/optimization/pretrained/deit_tiny_patch16_224_in1k.safetensors
+python -m src.linear_probe --config optimization.yaml --profile vit-native-deit \
+  --output models/optimization/vit-native-deit-linear-probe/linear_probe.keras
+python -m src.train --config optimization.yaml --profile vit-native-deit \
+  --initialize models/optimization/vit-native-deit-linear-probe/linear_probe.keras
+python -m src.linear_probe --config optimization.yaml --profile vit-native-deit-head-refit \
+  --initialize models/optimization/vit-native-deit/vit_pretrained_best.keras \
+  --output models/optimization/vit-native-deit-head-refit/vit_pretrained_best.keras
+python -m src.linear_probe --config optimization.yaml --profile vit-native-deit-full-refit \
+  --fixed-epochs --epochs 22 \
+  --initialize models/optimization/vit-native-deit/vit_pretrained_best.keras \
+  --output models/optimization/vit-native-deit-full-refit/vit_pretrained_best.keras
+```
+
+The native classifier refit selected epoch 22 on development. The full-data
+refit uses that fixed budget and starts from the same pre-refit head.
+
+The DeiT-Tiny source file has SHA-256
+`21d4764d94f6c3ffdb6da3581115a0a1ee2d505537d96883b540e54766407c9e`.
+The adapted 64×64 forward pass matched an independent PyTorch reference
+using the same resized embeddings to a maximum probability error of
+`4.9e-9`. The exported Keras checkpoint passed a reload check.
+
+The exported model uses ordinary Keras inference at 64×64. The published
+checkpoint for this transfer recipe is `models/vit_native_pretrained_best.keras`.
 
 ### Classifier refits and distillation
 
@@ -398,6 +515,16 @@ Use `resnet-distilled-gentle` to repeat distillation from the same scratch
 checkpoint with a lower peak learning rate of `2e-4`. Use `vit-distilled` with
 `models/optimization/vit/vit_scratch_best.keras` for the native ViT student.
 
+The `vit-native-deit-distilled` profile applies the same objective to the
+native ViT after transfer. Set `NATIVE_TRANSFER_CHECKPOINT` to the stronger
+development checkpoint from `vit-native-deit` and `vit-native-deit-head-refit`.
+
+```bash
+python -m src.train --config optimization.yaml --profile vit-native-deit-distilled \
+  --teacher "$TEACHER_CHECKPOINT" \
+  --initialize "$NATIVE_TRANSFER_CHECKPOINT"
+```
+
 ### Monitoring and evaluation
 
 Use `python -m src.evaluation --model "$CHECKPOINT"` to score the final
@@ -410,14 +537,17 @@ checkpoint on the official validation set.
 | `models/optimization/<profile>/runs/<run_id>/run_config.yaml` | Resolved settings and source checkpoints for a run |
 | `logs/optimization/campaign.log` | Stage progress for the local `tmux` campaign |
 | `logs/optimization/head-refits.log` | Progress and development scores for the ConvNeXt and DeiT III classifier refits |
+| `logs/optimization/gentle-transfer.log` | Progress for the lower-rate ConvNeXt and DeiT III runs |
+| `logs/optimization/resnet-gentle-followup.log` | Teacher selection and the final distillation runs |
+| `logs/optimization/official.log` | Weight-average trials and official scores for each family's development winner |
 | `logs/optimization/official_results.csv` | Final report generated after the queued experiments |
 
 The dataset, checkpoints, local runner, and generated outputs under
 `logs/optimization/` are Git-ignored. The commands above reproduce the
-individual stages from the project source. On the current machine, `tmux ls`
-shows the active campaign and follow-up session. A retry skips profiles with
-completed checkpoints and logs. Interrupted stages without a completed result
-start over.
+individual stages from the project source. The local campaign finished on
+1 December 2026 at 04:08, and no `tmux` sessions remain. A retry skips
+profiles with completed checkpoints and logs. Interrupted stages without a
+completed result start over.
 
 ## Regression tests
 
@@ -425,7 +555,7 @@ start over.
 python -m unittest discover -s tests -v
 ```
 
-All 11 regression tests passed during this study. GPU smoke checks covered
+All 12 regression tests passed. GPU smoke checks covered
 mixed-precision ConvNeXt initialization, classifier probing, and training with
 a frozen teacher. An actual distilled checkpoint also reloaded through the
 ordinary inference code as a standalone 200-class classifier.
@@ -434,7 +564,8 @@ The regression suite covers the development split manifest, validation layout
 repair, class and path validation, augmentation precision, checkpoint
 publication and archival, preservation of published aliases across refits,
 legacy checkpoint loading, experiment CSV compatibility, ViT serialization
-and attention rollout, and ensemble tie handling.
+and attention rollout, pretrained patch and positional-weight resizing, and
+ensemble tie handling.
 
 ## Historical validation results
 

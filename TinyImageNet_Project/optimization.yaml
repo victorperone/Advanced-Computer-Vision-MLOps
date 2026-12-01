@@ -137,6 +137,45 @@ vit: &vit
     transformer_layers: 8
     dropout_rate: 0.1
 
+vit-native-deit: &vit-native-deit
+  <<: *vit
+  pretrained: true
+  vit_weights: models/optimization/pretrained/deit_tiny_patch16_224_in1k.safetensors
+  vit_adapt_weights: true
+  models_dir: models/optimization/vit-native-deit
+  logs_dir: logs/optimization/vit-native-deit
+  train_img_size: 64
+  epochs: 30
+  patience: 8
+  learning_rate: 0.00008
+  max_lr: 0.00008
+  warmup_fraction: 0.08
+  mix_probability: 0.30
+  probe_lr: 0.001
+
+vit-native-deit-head-refit: &vit-native-deit-head-refit
+  <<: *vit-native-deit
+  models_dir: models/optimization/vit-native-deit-head-refit
+  logs_dir: logs/optimization/vit-native-deit-head-refit
+  batch_size: 64
+  tf_data_ram_mib: 256
+
+vit-native-deit-full-refit:
+  <<: *vit-native-deit-head-refit
+  models_dir: models/optimization/vit-native-deit-full-refit
+  logs_dir: logs/optimization/vit-native-deit-full-refit
+  train_dir: data/tiny-imagenet-200/train
+  val_dir: data/tiny-imagenet-200/val/images
+
+vit-native-deit-distilled:
+  <<: *vit-native-deit
+  models_dir: models/optimization/vit-native-deit-distilled
+  logs_dir: logs/optimization/vit-native-deit-distilled
+  batch_size: 64
+  label_smoothing: 0.02
+  mix_probability: 0.20
+  distillation_weight: 0.65
+
 vit-deit: &vit-deit
   model_type: vit
   pretrained: true
@@ -185,13 +224,19 @@ vit-deit-full-refit:
   train_dir: data/tiny-imagenet-200/train
   val_dir: data/tiny-imagenet-200/val/images
 
-efficientnet-gentle:
+efficientnet-gentle: &efficientnet-gentle
   <<: *efficientnet
   models_dir: models/optimization/efficientnet-gentle
   logs_dir: logs/optimization/efficientnet-gentle
   freeze_backbone_bn: true
   rotation_degrees: 15
   adapt_cosine: true
+
+efficientnet-gentle-head-refit:
+  <<: *efficientnet-gentle
+  models_dir: models/optimization/efficientnet-gentle-head-refit
+  logs_dir: logs/optimization/efficientnet-gentle-head-refit
+  probe_lr: 0.001
 
 resnet-distilled: &resnet-distilled
   <<: *resnet

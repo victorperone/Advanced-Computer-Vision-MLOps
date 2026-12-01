@@ -11,6 +11,7 @@ import tensorflow as tf
 
 from src.artifacts import append_experiment, publish_best_checkpoint
 from src.data_loader import organize_validation_data
+from src.deit import _resize_patch_kernel, _resize_positions
 from src.ensemble import hard_vote, soft_vote
 from src.grad_cam import compute_attention_rollout
 from src.linear_probe import fit_linear_probe
@@ -156,6 +157,17 @@ class ArtifactTests(unittest.TestCase):
 
 
 class InferenceTests(unittest.TestCase):
+    def test_deit_resize_preserves_patch_scale_and_class_position(self):
+        kernel = np.arange(24, dtype=np.float32).reshape(2, 2, 3, 2)
+        resized = _resize_patch_kernel(kernel, (1, 1))
+        np.testing.assert_allclose(resized, kernel.sum(axis=(0, 1), keepdims=True))
+
+        patch_position = np.array([3, -7], dtype=np.float32)
+        positions = np.vstack(([8, 11], np.tile(patch_position, (4, 1)))).astype(np.float32)
+        resized = _resize_positions(positions, (3, 3))
+        np.testing.assert_array_equal(resized[0], positions[0])
+        np.testing.assert_allclose(resized[1:], np.tile(patch_position, (9, 1)), atol=1e-6)
+
     def test_legacy_input_cast_can_load_without_executing_lambda(self):
         def legacy_cast(inputs):
             return tf.cast(inputs, tf.float32)

@@ -39,7 +39,7 @@ def fit_linear_probe(cfg, output, *, epochs=24, initialize=None, fixed_epochs=Fa
         )
         if cfg.get("vit_weights"):
             from src.deit import load_deit_weights
-            load_deit_weights(model, cfg["vit_weights"])
+            load_deit_weights(model, cfg["vit_weights"], adapt_backbone=cfg.get("vit_adapt_weights", False))
     else:
         model = load_checkpoint(initialize)
         if get_model_type(model) != architecture or model.output_shape[-1] != cfg["num_classes"]:

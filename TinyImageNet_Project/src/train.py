@@ -90,7 +90,7 @@ def train(cfg=None, *, teacher_path=None, initialize=None):
         model.load_weights(initialize)
     elif vit_weights:
         from src.deit import load_deit_weights
-        load_deit_weights(model, vit_weights)
+        load_deit_weights(model, vit_weights, adapt_backbone=cfg.get("vit_adapt_weights", False))
     if teacher_path is not None:
         model = DistilledClassifier(
             model, load_checkpoint(teacher_path), temperature=cfg.get("distillation_temperature", 2.0),
