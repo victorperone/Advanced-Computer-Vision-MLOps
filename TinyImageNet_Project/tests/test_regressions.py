@@ -1,5 +1,6 @@
 import csv
 from datetime import datetime
+import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
@@ -12,7 +13,7 @@ import tensorflow as tf
 from src.artifacts import append_experiment, publish_best_checkpoint
 from src.data_loader import organize_validation_data
 from src.deit import _resize_patch_kernel, _resize_positions
-from src.ensemble import hard_vote, soft_vote
+from src.ensemble import hard_vote, save_ensemble, soft_vote
 from src.grad_cam import compute_attention_rollout
 from src.linear_probe import fit_linear_probe
 from src.models import get_model, load_checkpoint
@@ -215,6 +216,28 @@ class InferenceTests(unittest.TestCase):
         ])
         np.testing.assert_array_equal(hard_vote(probabilities), [1, 0])
         np.testing.assert_array_equal(soft_vote(probabilities), [2, 0])
+
+    def test_ensemble_reports_record_voted_predictions(self):
+        probabilities = np.array([
+            [[0.51, 0.00, 0.49], [0.80, 0.19, 0.01]],
+            [[0.00, 0.52, 0.48], [0.70, 0.25, 0.05]],
+        ], dtype=np.float32)
+        targets = np.array([2, 0])
+        members = {Path("a.keras"): 0.5, Path("b.keras"): 0.5}
+        with TemporaryDirectory() as temp:
+            for method, expected, accuracy in (("soft", [2, 0], 1.0), ("hard", [1, 0], 0.5)):
+                output = Path(temp) / method
+                result = save_ensemble(output, probabilities, targets, ["x", "y", "z"], ["i.JPEG", "j.JPEG"],
+                                       method=method, use_tta=True, members=members)
+                self.assertEqual(result["accuracy"], accuracy)
+                with (output / "evaluation" / "ensemble" / "predictions.csv").open() as file:
+                    rows = list(csv.DictReader(file))
+                self.assertEqual([int(row["predicted_label_index"]) for row in rows], expected)
+                self.assertEqual(list(rows[0]), ["image_path", "true_label_index", "predicted_label_index",
+                                                 "confidence", "true_label", "predicted_label"])
+                summary = json.loads((output / "ensemble.json").read_text())
+                self.assertEqual((summary["method"], summary["tta"], summary["accuracy"]), (method, True, accuracy))
+                self.assertEqual([member["path"] for member in summary["members"]], ["a.keras", "b.keras"])
 
 
 if __name__ == "__main__":

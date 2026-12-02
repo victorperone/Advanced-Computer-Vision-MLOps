@@ -74,7 +74,7 @@ convnext: &convnext
   convnext_kwargs:
     dropout_rate: 0.15
 
-convnext-gentle:
+convnext-gentle: &convnext-gentle
   <<: *convnext
   models_dir: models/optimization/convnext-gentle
   logs_dir: logs/optimization/convnext-gentle
@@ -82,6 +82,19 @@ convnext-gentle:
   adapt_patience: 4
   adapt_warmup_epochs: 1
   adapt_lr: 0.00002
+
+convnext-gentle-head-refit: &convnext-gentle-head-refit
+  <<: *convnext-gentle
+  models_dir: models/optimization/convnext-gentle-head-refit
+  logs_dir: logs/optimization/convnext-gentle-head-refit
+  probe_lr: 0.001
+
+convnext-gentle-full-refit:
+  <<: *convnext-gentle-head-refit
+  models_dir: models/optimization/convnext-gentle-full-refit
+  logs_dir: logs/optimization/convnext-gentle-full-refit
+  train_dir: data/tiny-imagenet-200/train
+  val_dir: data/tiny-imagenet-200/val/images
 
 convnext-head-refit: &convnext-head-refit
   <<: *convnext
@@ -201,7 +214,7 @@ vit-deit: &vit-deit
     dropout_rate: 0.05
     layer_scale_init: 0.0001
 
-vit-deit-gentle:
+vit-deit-gentle: &vit-deit-gentle
   <<: *vit-deit
   models_dir: models/optimization/vit-deit-gentle
   logs_dir: logs/optimization/vit-deit-gentle
@@ -210,6 +223,19 @@ vit-deit-gentle:
   learning_rate: 0.00002
   max_lr: 0.00002
   warmup_fraction: 0.125
+
+vit-deit-gentle-head-refit: &vit-deit-gentle-head-refit
+  <<: *vit-deit-gentle
+  models_dir: models/optimization/vit-deit-gentle-head-refit
+  logs_dir: logs/optimization/vit-deit-gentle-head-refit
+  probe_lr: 0.001
+
+vit-deit-gentle-full-refit:
+  <<: *vit-deit-gentle-head-refit
+  models_dir: models/optimization/vit-deit-gentle-full-refit
+  logs_dir: logs/optimization/vit-deit-gentle-full-refit
+  train_dir: data/tiny-imagenet-200/train
+  val_dir: data/tiny-imagenet-200/val/images
 
 vit-deit-head-refit: &vit-deit-head-refit
   <<: *vit-deit

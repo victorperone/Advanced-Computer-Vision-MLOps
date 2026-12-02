@@ -14,13 +14,20 @@ from src.pipeline import load_validation
 from src.utils import add_config_arguments, configure_runtime, load_config
 
 
-def write_evaluation(probabilities, targets, class_names, model_name, logs_dir, image_paths):
+def write_evaluation(probabilities, targets, class_names, model_name, logs_dir, image_paths, predicted=None):
+    """Write per-image and per-class reports. ``predicted`` overrides the argmax, as in hard voting."""
     accuracy = validation_accuracy(probabilities, targets)
     count = len(class_names)
     if probabilities.shape != (len(image_paths), count) or len(targets) != len(image_paths):
         raise ValueError("Prediction count or class count does not match validation metadata.")
 
-    predicted = probabilities.argmax(axis=1)
+    if predicted is None:
+        predicted = probabilities.argmax(axis=1)
+    else:
+        predicted = np.asarray(predicted)
+        if predicted.shape != targets.shape:
+            raise ValueError("Predicted labels do not match the validation targets.")
+        accuracy = float(np.mean(predicted == targets))
     names = np.asarray(class_names)
     labels = np.arange(count)
     output = Path(logs_dir) / "evaluation" / model_name
@@ -30,7 +37,7 @@ def write_evaluation(probabilities, targets, class_names, model_name, logs_dir, 
         "image_path": image_paths,
         "true_label_index": targets,
         "predicted_label_index": predicted,
-        "confidence": probabilities.max(axis=1),
+        "confidence": probabilities[np.arange(len(predicted)), predicted],
         "true_label": names[targets],
         "predicted_label": names[predicted],
     })
